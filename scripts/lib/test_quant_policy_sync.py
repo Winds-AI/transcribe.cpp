@@ -88,6 +88,9 @@ NORM = [
     "frontend.window",                      # window frontend buffer
     "blk.1.tdnn1.bn.scale",                 # ecapa_tdnn folded BN affine (.bn.)
     "blk.1.res2.0.conv.bias",               # ecapa_tdnn conv bias (.bias)
+    "diar.sil_emb",                         # nemotron3_diar AOSC silence embedding
+    "enc.embed.norm.weight",                # nemotron3_diar pre-block LN (dot separator)
+    "enc.blocks.0.norm_1.weight",           # nemotron3_diar pre-LN block norm (norm_ prefix)
 ]
 
 # Conv bucket: 2D / depthwise / 1x1 pointwise conv kernels. The loader has no
@@ -110,6 +113,7 @@ CONV = [
     "blk.1.res2.0.conv.weight",             # ecapa_tdnn tap-major k>1 kernel
     "vad.proj.weight",                      # parakeet-ultra VAD head 1x1 conv
     "vad.ctx.weight",                       # parakeet-ultra VAD head k=5 conv
+    "diar.upsample.conv.weight",            # nemotron3_diar subpixel Conv1d (k=3)
 ]
 
 # Linear / Embed: ggml_mul_mat operands and the decoder token embedding.
@@ -137,6 +141,8 @@ LINEAR = [
     "blk.1.tdnn1.weight",                   # ecapa_tdnn 1x1 TDNN (a matmul operand)
     "asp.attn.weight",                      # ecapa_tdnn ASP attention 1x1 (NOT .conv.)
     "cls.out.weight",                       # ecapa_tdnn classifier head
+    "enc.blocks.0.attn.qkv.weight",         # nemotron3_diar fused q|k|v projection
+    "enc.pre_encode.proj.weight",           # nemotron3_diar feature-stacking projection
 ]
 
 # KNOWN DRIFT — policy.cpp::classify_tensor places these in the Norm (F32) or

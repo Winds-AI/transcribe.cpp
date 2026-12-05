@@ -90,6 +90,10 @@ namespace sortformer {
 extern const Arch arch;
 }
 
+namespace nemotron3_diar {
+extern const Arch arch;
+}
+
 namespace ecapa_tdnn {
 extern const Arch arch;
 }
@@ -108,7 +112,7 @@ const Arch * find_arch(const char * name) {
         &voxtral_realtime::arch, &canary_qwen::arch, &whisper::arch,    &moonshine::arch,    &moonshine_streaming::arch,
         &sensevoice::arch,       &funasr_nano::arch, &gigaam::arch,     &granite::arch,      &granite_nar::arch,
         &medasr::arch,           &moss::arch,        &sortformer::arch, &granite5_ctc::arch, &ecapa_tdnn::arch,
-        &silero_vad::arch,
+        &silero_vad::arch,       &nemotron3_diar::arch,
     };
     constexpr size_t k_n = sizeof(k_archs) / sizeof(k_archs[0]);
 
