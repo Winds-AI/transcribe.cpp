@@ -1,12 +1,15 @@
-//! DIARIZE role on Sortformer (TRANSCRIBE_SMOKE_SORTFORMER_MODEL) and whisper
+//! DIARIZE role on Sortformer (TRANSCRIBE_SMOKE_SORTFORMER_MODEL),
+//! Nemotron-3-Diarization (TRANSCRIBE_SMOKE_NEMOTRON3_DIAR_MODEL) and whisper
 //! (TRANSCRIBE_SMOKE_MODEL); the Busy path is covered in `src/diarize.rs`.
 
 mod common;
 
+use transcribe_cpp::sys::TRANSCRIBE_EXT_KIND_NEMOTRON3_DIAR_DIARIZE as N3DD;
 use transcribe_cpp::sys::TRANSCRIBE_EXT_KIND_SORTFORMER_DIARIZE as SFDR;
 use transcribe_cpp::{
     Backend, CancelToken, DiarizeExtension, DiarizeOptions, Error, ExtSlot, Model, ModelOptions,
-    Role, SortformerDiarizeOptions, SortformerPreset,
+    Nemotron3DiarDiarizeOptions, Nemotron3DiarPreset, Role, SortformerDiarizeOptions,
+    SortformerPreset,
 };
 
 #[test]
@@ -66,6 +69,62 @@ fn diarize_run_returns_turns_and_applies_preset() {
         })),
     };
     assert_ne!(rows(diarize.run(&pcm, &low_latency).unwrap()), default);
+}
+
+#[test]
+fn nemotron3_diar_runs_eight_speakers_and_applies_preset() {
+    let Some((model_path, pcm)) = common::smoke_nemotron3_diar_fixtures(
+        "nemotron3_diar_runs_eight_speakers_and_applies_preset",
+    ) else {
+        return;
+    };
+    // Exact segments are pinned in C (tests/nemotron3_diar_diarize_unit.cpp).
+    let cpu = ModelOptions {
+        backend: Backend::Cpu,
+        ..Default::default()
+    };
+    let model = Model::load_with(&model_path, &cpu).unwrap();
+    assert!(model.roles().contains(Role::Diarize));
+    assert_eq!(model.diarize_info().unwrap().max_speakers, 8);
+    assert!(model.accepts_ext(ExtSlot::DiarizeRun, N3DD));
+    assert!(!model.accepts_ext(ExtSlot::DiarizeRun, SFDR));
+    let mut diarize = model.diarize_session().unwrap();
+    let rows = |turns: Vec<transcribe_cpp::SpeakerSegment>| -> Vec<_> {
+        turns
+            .iter()
+            .map(|s| (s.t0_ms, s.t1_ms, s.speaker_id))
+            .collect()
+    };
+
+    let default = rows(diarize.run(&pcm, &DiarizeOptions::default()).unwrap());
+    let speakers: std::collections::BTreeSet<_> = default.iter().map(|r| r.2).collect();
+    assert_eq!(speakers.len(), 8, "{default:?}");
+    for &(t0, t1, speaker) in &default {
+        assert!(t0 < t1, "{t0} >= {t1}");
+        assert!((1..=8).contains(&speaker), "speaker {speaker}");
+    }
+
+    let preset = |p| DiarizeOptions {
+        family: Some(DiarizeExtension::Nemotron3Diar(
+            Nemotron3DiarDiarizeOptions { preset: Some(p) },
+        )),
+    };
+    assert_eq!(
+        rows(
+            diarize
+                .run(&pcm, &preset(Nemotron3DiarPreset::VeryHighLatency))
+                .unwrap()
+        ),
+        default
+    );
+    assert_ne!(
+        rows(
+            diarize
+                .run(&pcm, &preset(Nemotron3DiarPreset::LowLatency))
+                .unwrap()
+        ),
+        default
+    );
 }
 
 #[test]
