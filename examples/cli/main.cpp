@@ -8,6 +8,7 @@
 #include "cli.h"
 #include "wav.h"
 
+#include <algorithm>
 #include <cctype>
 #include <charconv>
 #include <cstdio>
