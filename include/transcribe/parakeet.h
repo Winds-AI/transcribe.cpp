@@ -24,6 +24,18 @@
 extern "C" {
 #endif
 
+/*
+ * Target-speaker models (GGUFs with enc.ts.* tensors): who speaks when, for the
+ * next transcribe_run_batch on this session. Pass the same audio n_speakers
+ * times; result i then holds only what speaker i said. activity is row-major
+ * [n_speakers][n_frames], one value 0..1 per 80 ms. A lone speaker needs a
+ * second all-zero row.
+ */
+TRANSCRIBE_API transcribe_status transcribe_parakeet_set_speaker_activity(struct transcribe_session * session,
+                                                                          const float *               activity,
+                                                                          int                         n_speakers,
+                                                                          int                         n_frames);
+
 /* 'PKST' little-endian = 0x54534B50 */
 #define TRANSCRIBE_EXT_KIND_PARAKEET_STREAM          0x54534B50u
 /* 'PKBS' little-endian = 0x53424B50 */

@@ -665,7 +665,7 @@ transcribe_status build_host_decoder_weights(const ParakeetModel & model, HostDe
         // [n_classes].
         out.ctc_head.n_classes = hp.head_ctc_n_classes;
         out.ctc_head.blank_id  = hp.head_ctc_n_classes - 1;  // NeMo convention
-        out.ctc_head.d_enc     = hp.enc_d_model;
+        out.ctc_head.d_enc     = hp.head_ctc_d;
 
         if (!read_tensor_to_f32(w.ctc_head.weight, out.ctc_head.weight)) {
             return TRANSCRIBE_ERR_GGUF;
@@ -1752,6 +1752,9 @@ transcribe_status decode_ctc_greedy(const HostDecoderWeights & w,
         const float * row   = logits_all.data() + static_cast<size_t>(t) * static_cast<size_t>(n_classes);
         const int     label = argmax_range(row, n_classes);
         if (label == prev_label) {
+            if (label != blank_id && !out_tokens.empty()) {
+                out_tokens.back().p = std::max(out_tokens.back().p, std::exp(row[label]));
+            }
             continue;  // run-length collapse
         }
         prev_label = label;

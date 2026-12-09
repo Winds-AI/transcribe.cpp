@@ -1075,7 +1075,9 @@ transcribe_status build_parakeet_weights(ggml_context *          ctx_meta,
                     (long long) n_classes);
             return TRANSCRIBE_ERR_GGUF;
         }
-        GET_LIN(weights.ctc_head.weight, "head.ctc.weight", 1, d_model, n_classes);
+        const int64_t ctc_d = ctc_peek->ne[1];
+        GET_LIN(weights.ctc_head.weight, "head.ctc.weight", 1, ctc_d, n_classes);
+        const_cast<ParakeetHParams &>(hp).head_ctc_d = static_cast<int32_t>(ctc_d);
         GET_F32(weights.ctc_head.bias, "head.ctc.bias", n_classes);
         // Stash the resolved vocab+1 into hp. const_cast is safe: the
         // loader is the single producer of hp, writable while loading.
@@ -1134,6 +1136,45 @@ transcribe_status build_parakeet_weights(ggml_context *          ctx_meta,
                 GET_F32(kernel.bg.lin3_b, lname("enc.bg_spk_kernel.%d.3.bias", layer), d_model);
             }
             weights.spk_kernels.push_back(kernel);
+        }
+    }
+
+    // ----- optional target-speaker conditioning -----
+    if (ggml_get_tensor(ctx_meta, "enc.ts.fddt.0.weight") != nullptr) {
+        const_cast<ParakeetHParams &>(hp).has_target_speaker = true;
+        auto & ts = weights.ts;
+        ts.fddt.resize(hp.enc_n_layers);
+        ts.cross.resize(hp.enc_n_layers);
+        ts.refine.resize(hp.enc_n_layers);
+        for (int i = 0; i < hp.enc_n_layers; ++i) {
+            GET_F32(ts.fddt[i].w, lname("enc.ts.fddt.%d.weight", i), 4, d_model);
+            GET_F32(ts.fddt[i].b, lname("enc.ts.fddt.%d.bias", i), 4, d_model);
+            if (ggml_get_tensor(ctx_meta, lname("enc.ts.cross.%d.gate", i)) != nullptr) {
+                auto & c = ts.cross[i];
+                GET_F32(c.gate, lname("enc.ts.cross.%d.gate", i), 1);
+                GET_F32(c.norm_w, lname("enc.ts.cross.%d.norm.weight", i), d_model);
+                GET_F32(c.norm_b, lname("enc.ts.cross.%d.norm.bias", i), d_model);
+                GET_LIN(c.q_w, lname("enc.ts.cross.%d.q.weight", i), d_model, d_model);
+                GET_F32(c.q_b, lname("enc.ts.cross.%d.q.bias", i), d_model);
+                GET_LIN(c.k_w, lname("enc.ts.cross.%d.k.weight", i), d_model, d_model);
+                GET_F32(c.k_b, lname("enc.ts.cross.%d.k.bias", i), d_model);
+                GET_LIN(c.v_w, lname("enc.ts.cross.%d.v.weight", i), d_model, d_model);
+                GET_F32(c.v_b, lname("enc.ts.cross.%d.v.bias", i), d_model);
+                GET_LIN(c.o_w, lname("enc.ts.cross.%d.out.weight", i), d_model, d_model);
+                GET_F32(c.o_b, lname("enc.ts.cross.%d.out.bias", i), d_model);
+            }
+            if (ggml_get_tensor(ctx_meta, lname("enc.ts.refine.%d.gate", i)) != nullptr) {
+                auto & r = ts.refine[i];
+                GET_F32(r.gate, lname("enc.ts.refine.%d.gate", i), 1);
+                GET_F32(r.norm_w, lname("enc.ts.refine.%d.norm.weight", i), d_model);
+                GET_F32(r.norm_b, lname("enc.ts.refine.%d.norm.bias", i), d_model);
+                GET_F32(r.act_w, lname("enc.ts.refine.%d.act.weight", i), d_model);
+                GET_F32(r.act_b, lname("enc.ts.refine.%d.act.bias", i), 1);
+            }
+        }
+        if (ggml_tensor * p = ggml_get_tensor(ctx_meta, "enc.ts.proj.weight"); p != nullptr) {
+            GET_LIN(ts.proj_w, "enc.ts.proj.weight", d_model, p->ne[1]);
+            GET_F32(ts.proj_b, "enc.ts.proj.bias", p->ne[1]);
         }
     }
 

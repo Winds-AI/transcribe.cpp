@@ -384,6 +384,11 @@ struct ParakeetSession final : public transcribe_session {
     // compute_ctx is reset next run().
     ggml_tensor * encoder_out = nullptr;
 
+    // Target-speaker models: who speaks when for the next run_batch, one row per
+    // utterance slot (= speaker), 80 ms frames, 0..1. Consumed by that call.
+    std::vector<float> ts_activity;
+    int                ts_rows = 0;
+
     // Per-context scratch reused across runs.
     std::vector<float>    mel_buf;
     std::vector<float>    pos_buf;

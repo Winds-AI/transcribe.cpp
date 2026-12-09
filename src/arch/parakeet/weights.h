@@ -243,6 +243,8 @@ struct ParakeetHParams {
     // [vocab+1, d_model, 1] in PyTorch -> ggml ne [1, d_model, vocab+1]).
     // Zero for TDT/RNNT.
     int32_t head_ctc_n_classes = 0;
+    int32_t head_ctc_d         = 0;      // encoder output width the CTC head reads
+    bool    has_target_speaker = false;  // enc.ts.* tensors present
 
     // Language-conditioning prompt MLP (NeMo
     // EncDecRNNTBPEModelWithPrompt). Multilingual variants mix a one-hot
@@ -411,6 +413,29 @@ struct ParakeetPromptMlp {
 
 // NeMo Sequential(Linear, ReLU, Dropout, Linear); dropout is inactive at
 // inference and only the two Linear slots carry tensors.
+struct ParakeetTargetSpeaker {
+    // Diarization-conditioned transcription (Pandemonium / DiCoP): the same
+    // audio is encoded once per speaker, each row told per 80 ms frame how much
+    // it is silence / its speaker / somebody else / both (STNO).
+    struct Fddt {
+        ggml_tensor * w = nullptr;  // ne [4, d_model]  silence, target, other, overlap
+        ggml_tensor * b = nullptr;  // ne [4, d_model]
+    };
+    struct Cross {  // per-frame attention across the speakers of the group
+        ggml_tensor *norm_w = nullptr, *norm_b = nullptr, *gate = nullptr;
+        ggml_tensor *q_w = nullptr, *q_b = nullptr, *k_w = nullptr, *k_b = nullptr, *v_w = nullptr, *v_b = nullptr,
+                    *o_w = nullptr, *o_b = nullptr;
+    };
+    struct Refine {  // re-estimates who speaks from the model's own state
+        ggml_tensor *norm_w = nullptr, *norm_b = nullptr, *act_w = nullptr, *act_b = nullptr, *gate = nullptr;
+    };
+    std::vector<Fddt>   fddt;    // one per layer
+    std::vector<Cross>  cross;   // per layer, gate == nullptr when absent
+    std::vector<Refine> refine;  // per layer, gate == nullptr when absent
+    ggml_tensor *       proj_w = nullptr;  // CTC head's hidden layer (frozen TDT joint, zero predictor)
+    ggml_tensor *       proj_b = nullptr;
+};
+
 struct ParakeetSpkKernelFF {
     ggml_tensor * lin0_w = nullptr;  // [d_model, d_model]
     ggml_tensor * lin0_b = nullptr;  // [d_model]
@@ -462,6 +487,7 @@ struct ParakeetWeights {
     std::vector<ParakeetBlock>     blocks;       // hp.enc_n_layers entries
     ParakeetPredictor              predictor;    // empty when head_kind=CTC
     ParakeetJoint                  joint;        // empty when head_kind=CTC
+    ParakeetTargetSpeaker          ts;           // populated when has_target_speaker
     ParakeetCtcHead                ctc_head;     // populated when head_kind=CTC
     ParakeetPromptMlp              prompt;       // populated when hp.has_prompt
     std::vector<ParakeetSpkKernel> spk_kernels;  // populated when hp.has_spk_kernel

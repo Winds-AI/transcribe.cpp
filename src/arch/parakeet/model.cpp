@@ -2217,6 +2217,29 @@ static transcribe_status run_batch_encode(ParakeetSession *                     
         fill_length_masks(eb, lens, nf, T_enc, real_tenc);
     }
 
+    // Target-speaker models: per-frame silence / target / other / overlap weights from the activity rows.
+    if (eb.stno_in != nullptr) {
+        std::vector<float> m(static_cast<size_t>(4) * T_enc * n, 0.0f);
+        const int          cols = pc->ts_rows == n ? static_cast<int>(pc->ts_activity.size()) / n : 0;
+        for (int g = 0; g < n; ++g) {
+            for (int t = 0; t < T_enc; ++t) {
+                // without activity the row is told it hears its own speaker alone
+                const float a = cols == 0 ? 1.0f : t < cols ? pc->ts_activity[static_cast<size_t>(g) * cols + t] : 0.0f;
+                float       o = 1.0f;
+                for (int j = 0; j < n && cols > 0; ++j) {
+                    o *= j == g ? 1.0f : 1.0f - (t < cols ? pc->ts_activity[static_cast<size_t>(j) * cols + t] : 0.0f);
+                }
+                float * p = m.data() + (static_cast<size_t>(g) * T_enc + t) * 4;
+                p[0]      = (1.0f - a) * o;
+                p[1]      = a * o;
+                p[2]      = (1.0f - a) * (1.0f - o);
+                p[3]      = a * (1.0f - o);
+            }
+        }
+        ggml_backend_tensor_set(eb.stno_in, m.data(), 0, m.size() * sizeof(float));
+        pc->ts_rows = 0;
+    }
+
     // Positional embedding (batch-independent; depends only on T_enc).
     if (eb.pos_emb_in != nullptr) {
         const int  d_model    = pm->hparams.enc_d_model;
@@ -2361,6 +2384,17 @@ static transcribe_status run_batch_encode(ParakeetSession *                     
         pc, n, pc->enc_host.data(), utt_elems, pc->t_encode_us, total_mel_us, [&](int b, const float * enc_b) {
             return decode_and_populate(pc, pm, params, enc_b, real_tenc[b], d_enc, /*utt_index=*/b, enc_dump_name);
         });
+}
+
+transcribe_status set_speaker_activity(transcribe_session * session, const float * activity, int n_speakers, int n_frames) {
+    auto * pc = static_cast<ParakeetSession *>(session);
+    auto * pm = pc != nullptr ? static_cast<ParakeetModel *>(pc->model) : nullptr;
+    if (pm == nullptr || !pm->hparams.has_target_speaker || activity == nullptr || n_speakers < 1 || n_frames < 1) {
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    pc->ts_activity.assign(activity, activity + static_cast<size_t>(n_speakers) * n_frames);
+    pc->ts_rows = n_speakers;
+    return TRANSCRIBE_OK;
 }
 
 transcribe_status run_batch(transcribe_session *          session,
@@ -4452,4 +4486,11 @@ extern "C" void transcribe_parakeet_buffered_stream_ext_init(struct transcribe_p
     p->left_ms  = -1;  // model default
     p->chunk_ms = -1;
     p->right_ms = -1;
+}
+
+extern "C" TRANSCRIBE_API transcribe_status transcribe_parakeet_set_speaker_activity(transcribe_session * session,
+                                                                                     const float *        activity,
+                                                                                     int                  n_speakers,
+                                                                                     int                  n_frames) {
+    return transcribe::parakeet::set_speaker_activity(session, activity, n_speakers, n_frames);
 }
