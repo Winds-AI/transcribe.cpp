@@ -190,6 +190,26 @@ impl Session {
         Ok(results)
     }
 
+    /// Target-speaker models (Parakeet GGUFs with `enc.ts.*` tensors): who
+    /// speaks when, for the next [`run_batch`](Self::run_batch) only. Pass the
+    /// same audio once per speaker; result `i` then holds only what speaker `i`
+    /// said. `activity` is row-major `[n_speakers][n_frames]`, one value in
+    /// `0..=1` per 80 ms frame. A lone speaker needs a second all-zero row.
+    pub fn set_speaker_activity(&mut self, activity: &[f32], n_speakers: usize) -> Result<()> {
+        if n_speakers == 0 || activity.is_empty() || activity.len() % n_speakers != 0 {
+            return Err(error_for_status(
+                sys::transcribe_status::TRANSCRIBE_ERR_INVALID_ARG,
+                "speaker activity",
+            ));
+        }
+        let rows = clamp_len(n_speakers)?;
+        let frames = clamp_len(activity.len() / n_speakers)?;
+        let status = unsafe {
+            sys::transcribe_parakeet_set_speaker_activity(self.ptr, activity.as_ptr(), rows, frames)
+        };
+        check(status, "speaker activity")
+    }
+
     /// The effective per-session limits.
     pub fn limits(&self) -> Result<SessionLimits> {
         let mut out: sys::transcribe_session_limits = unsafe { std::mem::zeroed() };

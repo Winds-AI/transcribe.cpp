@@ -1701,6 +1701,14 @@ const _: () = {
         [::std::mem::offset_of!(transcribe_parakeet_stream_ext, att_context_right) - 16usize];
 };
 unsafe extern "C" {
+    pub fn transcribe_parakeet_set_speaker_activity(
+        session: *mut transcribe_session,
+        activity: *const f32,
+        n_speakers: ::std::os::raw::c_int,
+        n_frames: ::std::os::raw::c_int,
+    ) -> transcribe_status;
+}
+unsafe extern "C" {
     pub fn transcribe_parakeet_stream_ext_init(ext: *mut transcribe_parakeet_stream_ext);
 }
 #[repr(C)]

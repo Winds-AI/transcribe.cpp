@@ -160,6 +160,9 @@ struct EncoderBuild {
     // union of the other active speakers, both aligned to encoder frames.
     ggml_tensor * spk_mask_in = nullptr;
     ggml_tensor * bg_mask_in  = nullptr;
+    // Target-speaker models (enc.ts.*): per-frame silence / target / other /
+    // overlap weights, ne [4, T_enc, n_batch].
+    ggml_tensor * stno_in = nullptr;
 
     // Kernel-mode chunk gating (multitalker): I32 ne=[T_keep] gather
     // indices into the pre_encode output, filled by the driver with the
