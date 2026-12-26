@@ -31,6 +31,7 @@
 #include "ggml.h"
 #include "transcribe.h"
 
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -206,9 +207,12 @@ struct LstmState {
 // hop_length / sample_rate) for the public result accessors.
 struct TdtToken {
     int   id              = 0;
-    float p               = 0.0f;  // entropy-based confidence
+    float p               = 0.0f;  // entropy-based confidence (CTC: softmax probability)
     int   step_at_emit    = 0;
     int   duration_frames = 0;
+    // Of the emitting step's softmax over the tokens and blank (transcribe-token-stats.h).
+    float entropy         = NAN;
+    float margin          = NAN;
 };
 
 // What the transducer decoders hand back for vocabulary rescoring

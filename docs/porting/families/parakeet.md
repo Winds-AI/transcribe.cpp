@@ -326,6 +326,23 @@ This means the family-wide intake convention (".nemo is canonical")
 is now actually honored end-to-end by the tooling. No per-variant
 overrides; non-NeMo families are unaffected.
 
+## Token scores
+
+Every decode path (TDT, RNN-T, cache-aware streaming, CTC, the vocabulary
+tree) fills `p`, `entropy` and `margin` on its tokens. The distribution is the
+emitting step's softmax over the tokens and blank; the duration head and the
+vocabulary bonus are not in it.
+
+- Transducer `p` is `1 - entropy / ln(classes)`, not the token's probability,
+  so `entropy` adds nothing to it. `margin` does: it is negative when a
+  language mask or the vocabulary tree chose a token that was not the top one.
+- CTC `p` is the label's probability. A label held over several frames is
+  scored on its most confident one.
+- A spelling spliced in by the vocabulary carries the least sure `p`,
+  `entropy` and `margin` of the tokens it replaced.
+- `TRANSCRIBE_TIMESTAMPS_WORD` elides the token rows, and the scores with them.
+  Ask for `TOKEN` or `AUTO`.
+
 ## Gaps
 
 - Manifests record `hf_revision` but not local artifact hashes.

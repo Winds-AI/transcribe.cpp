@@ -16,6 +16,16 @@ struct TokenStats {
     float margin  = NAN;  // its logit minus the best other token's
 };
 
+// The logit of `id` minus the best other one. `id` must be in range.
+inline float token_margin(const float * logits, size_t n, int32_t id) {
+    const size_t k     = static_cast<size_t>(id);
+    float        other = -INFINITY;
+    for (size_t i = 0; i < n; ++i) {
+        other = i != k && logits[i] > other ? logits[i] : other;
+    }
+    return logits[k] - other;
+}
+
 // `id` is the emitted token's index into the n logits. All NaN when the row
 // cannot be scored (id out of range, n < 2, or a non-finite emitted logit).
 inline TokenStats token_stats(const float * logits, size_t n, int32_t id) {

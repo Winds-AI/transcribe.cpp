@@ -18,6 +18,7 @@
 #include "transcribe-batch-util.h"
 #include "transcribe-debug.h"
 #include "transcribe-log.h"
+#include "transcribe-token-stats.h"
 #include "vocabulary.h"
 #include "weights.h"
 
@@ -1077,6 +1078,47 @@ float token_confidence(const float * token_logits, int n_token_classes, std::vec
     return static_cast<float>(1.0 - entropy / max_entropy);
 }
 
+// What the joint's token logits say about emitting `id`: this family's p, with
+// the shared entropy and margin.
+TokenStats emit_stats(const float * token_logits, int n_token_classes, int id, std::vector<float> & scratch_probs) {
+    TokenStats s = token_stats(token_logits, static_cast<size_t>(n_token_classes), id);
+    s.p          = token_confidence(token_logits, n_token_classes, scratch_probs);
+    return s;
+}
+
+// emit_stats for several candidate tokens of one row: the softmax is walked
+// once, and only when a candidate asks.
+class RowStats {
+  public:
+    RowStats(const float * token_logits, int n_token_classes, std::vector<float> & scratch_probs) :
+        logits_(token_logits),
+        n_(n_token_classes),
+        scratch_(scratch_probs) {}
+
+    TokenStats of(int id) {
+        if (!ready_) {
+            row_   = emit_stats(logits_, n_, id, scratch_);
+            ready_ = true;
+        } else {
+            row_.margin = token_margin(logits_, static_cast<size_t>(n_), id);
+        }
+        return row_;
+    }
+
+  private:
+    const float *        logits_;
+    int                  n_;
+    std::vector<float> & scratch_;
+    TokenStats           row_;
+    bool                 ready_ = false;
+};
+
+void set_stats(TdtToken & tok, const TokenStats & s) {
+    tok.p       = s.p;
+    tok.entropy = s.entropy;
+    tok.margin  = s.margin;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -1232,11 +1274,10 @@ transcribe_status decode_tdt_greedy(const HostDecoderWeights &  w,
         const bool is_blank = (pred_token == blank_id);
         if (!is_blank) {
             const int64_t tc0 = ggml_time_us();
-            const float   p   = token_confidence(token_logits, n_token_cls, scratch_probs);
+            TdtToken      tok;
+            set_stats(tok, emit_stats(token_logits, n_token_cls, pred_token, scratch_probs));
             t_conf_us += ggml_time_us() - tc0;
-            TdtToken tok;
             tok.id              = pred_token;
-            tok.p               = p;
             tok.step_at_emit    = step;
             tok.duration_frames = duration;
             if (capture != nullptr && out_tokens.size() % DecodeCapture::k_checkpoint_every == 0) {
@@ -1447,11 +1488,10 @@ transcribe_status decode_rnnt_greedy(const HostDecoderWeights &  w,
             new_symbols = 0;
         } else {
             const int64_t tc0 = ggml_time_us();
-            const float   p   = token_confidence(token_logits, n_token_cls, scratch_probs);
+            TdtToken      tok;
+            set_stats(tok, emit_stats(token_logits, n_token_cls, pred_token, scratch_probs));
             t_conf_us += ggml_time_us() - tc0;
-            TdtToken tok;
             tok.id              = pred_token;
-            tok.p               = p;
             tok.step_at_emit    = step;
             tok.duration_frames = 1;
             if (capture != nullptr && out_tokens.size() % DecodeCapture::k_checkpoint_every == 0) {
@@ -1620,10 +1660,9 @@ transcribe_status decode_rnnt_greedy_streaming(const HostDecoderWeights &  w,
             step += 1;
             new_symbols = 0;
         } else {
-            const float p = token_confidence(token_logits, n_token_cls, scratch_probs);
-            TdtToken    tok;
+            TdtToken tok;
+            set_stats(tok, emit_stats(token_logits, n_token_cls, pred_token, scratch_probs));
             tok.id              = pred_token;
-            tok.p               = p;
             tok.step_at_emit    = frame_offset + step;
             tok.duration_frames = 1;
             if (capture != nullptr && out_tokens.size() % DecodeCapture::k_checkpoint_every == 0) {
@@ -1758,13 +1797,20 @@ transcribe_status decode_ctc_greedy(const HostDecoderWeights &  w,
     // Greedy collapse: drop runs of identical labels, then drop blanks.
     // Per-emit `step_at_emit` is the encoder frame at which the label
     // first changed; duration_frames = 1.
+    // A label held over several frames is scored on its most confident one:
+    // p = exp(top log-prob), the model's own probability for the label.
+    auto score = [&](TdtToken & tok, const float * row) {
+        TokenStats s = token_stats(row, static_cast<size_t>(n_classes), tok.id);
+        s.p          = std::exp(row[tok.id]);
+        set_stats(tok, s);
+    };
     int prev_label = -1;
     for (int t = 0; t < T_enc; ++t) {
         const float * row   = logits_all.data() + static_cast<size_t>(t) * static_cast<size_t>(n_classes);
         const int     label = argmax_tokens(row, n_classes, mask);
         if (label == prev_label) {
-            if (label != blank_id && !out_tokens.empty()) {
-                out_tokens.back().p = std::max(out_tokens.back().p, std::exp(row[label]));
+            if (label != blank_id && !out_tokens.empty() && std::exp(row[label]) > out_tokens.back().p) {
+                score(out_tokens.back(), row);
             }
             continue;  // run-length collapse
         }
@@ -1773,10 +1819,8 @@ transcribe_status decode_ctc_greedy(const HostDecoderWeights &  w,
             continue;
         }
         TdtToken tok;
-        tok.id              = label;
-        // CTC greedy confidence = exp(top log-prob); this is the
-        // model's own probability for the chosen label, in [0, 1].
-        tok.p               = std::exp(row[label]);
+        tok.id = label;
+        score(tok, row);
         tok.step_at_emit    = t;
         tok.duration_frames = 1;
         out_tokens.push_back(tok);
@@ -2404,8 +2448,8 @@ bool build_batch_joint(BatchJoint & g, const HostJoint & j, ggml_backend_t backe
 struct BeamNode {
     int                                  parent = -1;
     int                                  id     = 0;
-    float                                p      = 0.0f;
-    int                                  step   = 0;
+    TokenStats                           stats;
+    int                                  step = 0;
     std::unique_ptr<PredictorCheckpoint> checkpoint;
 };
 
@@ -2464,29 +2508,29 @@ struct TreeShadow {
 };
 
 struct TreeExpansion {
-    int       parent                = -1;
-    int       token                 = 0;
-    double    raw_score             = 0.0;
-    double    vit_score             = 0.0;
-    int       origin_len            = 0;
-    int       origin_frame          = 0;
-    int       node                  = 0;
-    int       depth                 = 0;
-    int       completed_term        = -1;
-    int       completed_pieces      = 0;
-    int       completed_frame       = 0;
-    int       post_tokens           = 0;
-    int       post_words            = 0;
-    int       first_post_word_frame = -1;
-    bool      post_apostrophe       = false;
-    uint64_t  g_key                 = 0;
-    int       g_tail                = -1;
-    int       g_len                 = 0;
-    int       g_last_token          = -1;
-    LstmState g_prev;
-    LstmState g_state;
-    float     tok_p       = 0.0f;
-    int       target_step = 1;
+    int        parent                = -1;
+    int        token                 = 0;
+    double     raw_score             = 0.0;
+    double     vit_score             = 0.0;
+    int        origin_len            = 0;
+    int        origin_frame          = 0;
+    int        node                  = 0;
+    int        depth                 = 0;
+    int        completed_term        = -1;
+    int        completed_pieces      = 0;
+    int        completed_frame       = 0;
+    int        post_tokens           = 0;
+    int        post_words            = 0;
+    int        first_post_word_frame = -1;
+    bool       post_apostrophe       = false;
+    uint64_t   g_key                 = 0;
+    int        g_tail                = -1;
+    int        g_len                 = 0;
+    int        g_last_token          = -1;
+    LstmState  g_prev;
+    LstmState  g_state;
+    TokenStats tok_stats;
+    int        target_step = 1;
 };
 
 void merge_shadow(std::vector<TreeShadow> & set, TreeShadow && h) {
@@ -2746,7 +2790,7 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
             BeamNode          node;
             node.parent = p_tail;
             node.id     = e.token;
-            node.p      = e.tok_p;
+            node.stats  = e.tok_stats;
             node.step   = 0;
             if (capture != nullptr && p_len % k_cp == 0) {
                 node.checkpoint =
@@ -2808,8 +2852,8 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
             const bool mid_word  = (pred_token != blank_id && pred_kind == VocabularyTree::k_word_continue);
 
             if (gs < max_sym && !mid_word) {
-                const float gate     = (pred_token == blank_id) ? 5.5f : 8.0f;
-                float       p_cached = -1.0f;
+                const float gate = (pred_token == blank_id) ? 5.5f : 8.0f;
+                RowStats    stats(col, n_token_cls, scratch_probs);
                 for (const auto & rc : root_children) {
                     const int32_t rid   = rc.first;
                     const int     rnode = rc.second;
@@ -2824,9 +2868,6 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
                     const double max_bonus = bonus_n(1 + rem);
                     if (lp + max_bonus < -k_prune_slack) {
                         continue;
-                    }
-                    if (p_cached < 0.0f) {
-                        p_cached = token_confidence(col, n_token_cls, scratch_probs);
                     }
                     auto make_req = [&](bool end_now) {
                         TreeExpansion req;
@@ -2847,7 +2888,7 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
                         req.g_last_token     = G.last_token;
                         req.g_prev           = G.prev;
                         req.g_state          = G.state;
-                        req.tok_p            = p_cached;
+                        req.tok_stats        = stats.of(rid);
                         req.target_step      = gs + 1;
                         root_reqs.push_back(std::move(req));
                     };
@@ -2888,7 +2929,7 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
             BeamNode node;
             node.parent = G.tail;
             node.id     = pred_token;
-            node.p      = token_confidence(col, n_token_cls, scratch_probs);
+            node.stats  = emit_stats(col, n_token_cls, pred_token, scratch_probs);
             node.step   = t;
             if (capture != nullptr && G.len % k_cp == 0) {
                 node.checkpoint =
@@ -3006,13 +3047,7 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
                     continue;
                 }
 
-                float p_cached = -1.0f;
-                auto  conf     = [&]() {
-                    if (p_cached < 0.0f) {
-                        p_cached = token_confidence(col, n_token_cls, scratch_probs);
-                    }
-                    return p_cached;
-                };
+                RowStats stats(col, n_token_cls, scratch_probs);
 
                 if (a.node == 0 && a.completed_term < 0) {
                     for (const auto & rc : root_children) {
@@ -3043,7 +3078,7 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
                             e.completed_term   = end_now ? tree.nodes[static_cast<size_t>(rnode)].term : -1;
                             e.completed_pieces = end_now ? 1 : 0;
                             e.completed_frame  = t;
-                            e.tok_p            = conf();
+                            e.tok_stats        = stats.of(rid);
                             expansions.push_back(std::move(e));
                         };
                         if (tree.nodes[static_cast<size_t>(rnode)].end) {
@@ -3076,7 +3111,7 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
                                 e.completed_term   = nn.term;
                                 e.completed_pieces = next_depth;
                                 e.completed_frame  = t;
-                                e.tok_p            = conf();
+                                e.tok_stats        = stats.of(cid);
                                 expansions.push_back(std::move(e));
                             }
                         }
@@ -3092,7 +3127,7 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
                                 e.origin_frame = a.origin_frame;
                                 e.node         = next_node;
                                 e.depth        = next_depth;
-                                e.tok_p        = conf();
+                                e.tok_stats    = stats.of(cid);
                                 expansions.push_back(std::move(e));
                             }
                         }
@@ -3123,7 +3158,7 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
                                                               t :
                                                               a.first_post_word_frame;
                                 e.post_apostrophe = a.post_apostrophe || (a.post_tokens == 0 && gtok == apostrophe_id);
-                                e.tok_p           = conf();
+                                e.tok_stats       = stats.of(gtok);
                                 expansions.push_back(std::move(e));
                             }
                         }
@@ -3178,7 +3213,7 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
                 int cur_n = G.tail;
                 for (int k = G.len - 1; k >= s.origin_len && cur_n >= 0; --k) {
                     const BeamNode & bn                            = nodes[static_cast<size_t>(cur_n)];
-                    g_since[static_cast<size_t>(k - s.origin_len)] = TdtToken{ bn.id, bn.p, bn.step, 1 };
+                    g_since[static_cast<size_t>(k - s.origin_len)] = TdtToken{ bn.id, bn.stats.p, bn.step, 1 };
                     cur_n                                          = bn.parent;
                 }
             }
@@ -3319,8 +3354,8 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
             capture->checkpoints.push_back(std::move(cp));
         }
         TdtToken tok_out;
+        set_stats(tok_out, node.stats);
         tok_out.id              = node.id;
-        tok_out.p               = node.p;
         tok_out.step_at_emit    = node.step;
         tok_out.duration_frames = 1;
         out_tokens.push_back(tok_out);

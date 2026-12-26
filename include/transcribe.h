@@ -2781,10 +2781,10 @@ TRANSCRIBE_API void transcribe_word_init(struct transcribe_word * out);
 /*
  * transcribe_token::p is the per-token probability when the
  * architecture produces one, or NaN when it does not. The semantic of
- * "token probability" varies by family (joint softmax for transducer,
- * per-step softmax for autoregressive, per-frame argmax probability
- * for CTC) and callers should treat it as a confidence hint, not a
- * calibrated probability.
+ * "token probability" varies by family (per-step softmax for
+ * autoregressive, per-frame argmax probability for CTC; Parakeet's
+ * transducers report 1 - entropy / ln(vocabulary size)) and callers
+ * should treat it as a confidence hint, not a calibrated probability.
  *
  * entropy and margin describe the whole distribution the token was picked
  * from, over the decoder's full vocabulary, or are NaN when the family does

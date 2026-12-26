@@ -8,6 +8,7 @@
 #include "transcribe/parakeet.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -212,13 +213,17 @@ int main() {
         auto b         = bias({ "Wazuh" });
         b.terms[0].ids = { 20, 21, 22 };
         b.spellings.push_back({ "wasolog", 0 });
-        auto toks = tokens({ 10, 11, 12, 13 }, { 0.9f, 0.2f, 0.8f, 0.7f });
+        auto toks       = tokens({ 10, 11, 12, 13 }, { 0.9f, 0.2f, 0.8f, 0.7f });
+        toks[1].entropy = 0.5f, toks[1].margin = 1.0f;
+        toks[2].entropy = 2.0f, toks[2].margin = 3.0f;
         pv::apply_vocabulary_spellings(words({ "the", "waso", "log", "today" }), b, toks);
         check(ids_of(toks) == std::vector<int>{ 10, 20, 21, 22, 13 }, "a multi-word spelling is spliced");
         check(toks[1].step_at_emit == 10 && toks[2].step_at_emit == 15 && toks[3].step_at_emit == 20,
               "spliced emit frames are interpolated");
         check(toks[1].p == 0.2f && toks[2].p == 0.2f && toks[3].p == 0.2f,
               "multi-token splice keeps the minimum confidence");
+        check(toks[2].entropy == 2.0f && toks[2].margin == 1.0f, "and the least sure entropy and margin");
+        check(std::isnan(toks[4].margin), "a token outside the span keeps its own");
         check(toks[1].duration_frames == 1 && toks[2].duration_frames == 1 && toks[3].duration_frames == 2,
               "multi-token splice keeps the last duration");
     }

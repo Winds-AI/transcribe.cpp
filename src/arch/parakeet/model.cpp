@@ -1225,6 +1225,8 @@ transcribe_status build_result_from_raw_tokens(ParakeetSession *             pc,
         transcribe_session::TokenEntry te;
         te.id                  = rt.id;
         te.p                   = rt.p;
+        te.entropy             = rt.entropy;
+        te.margin              = rt.margin;
         te.t0_ms               = static_cast<int64_t>(std::llround(frame_to_ms * static_cast<double>(rt.step_at_emit)));
         // duration_frames=0 yields a zero-width "point in time" token.
         const double end_frame = static_cast<double>(rt.step_at_emit) + static_cast<double>(rt.duration_frames);
@@ -3209,9 +3211,11 @@ void rebuild_streaming_result_text(ParakeetSession * pc, const ParakeetModel * p
             continue;
         }
         transcribe_session::TokenEntry te;
-        te.id    = tk.id;
-        te.p     = tk.p;
-        te.t0_ms = static_cast<int64_t>(std::llround(frame_to_ms * static_cast<double>(tk.step_at_emit)));
+        te.id      = tk.id;
+        te.p       = tk.p;
+        te.entropy = tk.entropy;
+        te.margin  = tk.margin;
+        te.t0_ms   = static_cast<int64_t>(std::llround(frame_to_ms * static_cast<double>(tk.step_at_emit)));
         te.t1_ms =
             static_cast<int64_t>(std::llround(frame_to_ms * static_cast<double>(tk.step_at_emit + tk.duration_frames)));
         te.seg_index  = 0;

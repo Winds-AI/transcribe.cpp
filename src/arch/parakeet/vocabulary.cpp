@@ -454,17 +454,19 @@ void splice_vocabulary_replacements(const std::vector<VocabularyCandidate> & cho
         }
         const TdtToken & first = tokens[static_cast<size_t>(c.first)];
         const TdtToken & lastk = tokens[static_cast<size_t>(c.end - 1)];
-        float            p     = 1.0f;
-        for (int k = c.first; k < c.end; ++k) {
-            p = std::min(p, tokens[static_cast<size_t>(k)].p);
+        TdtToken         worst = first;  // the least sure value of each score over the span
+        for (int k = c.first + 1; k < c.end; ++k) {
+            const TdtToken & tk = tokens[static_cast<size_t>(k)];
+            worst.p             = std::min(worst.p, tk.p);
+            worst.entropy       = std::max(worst.entropy, tk.entropy);
+            worst.margin        = std::min(worst.margin, tk.margin);
         }
         const auto & ids  = bias.terms[static_cast<size_t>(c.term)].ids;
         const int    n    = static_cast<int>(ids.size());
         const int    span = lastk.step_at_emit - first.step_at_emit;
         for (int k = 0; k < n; ++k) {
-            TdtToken t;
+            TdtToken t        = worst;
             t.id              = ids[static_cast<size_t>(k)];
-            t.p               = p;
             t.step_at_emit    = first.step_at_emit + (n > 1 ? span * k / (n - 1) : 0);
             t.duration_frames = (k == n - 1) ? lastk.duration_frames : 1;
             out.push_back(t);

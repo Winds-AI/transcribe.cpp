@@ -174,9 +174,9 @@ std::vector<VocabularyCandidate> resolve_vocabulary_spellings(const std::vector<
                                                               const VocabularyBias &                   bias);
 
 // Splice each selected span into its term's pieces, spread over the span:
-// the minimum token confidence, emit frames interpolated from first to last,
-// and the last token's duration. `chosen` must be sorted by `first` and must
-// not overlap.
+// the least sure p, entropy and margin among its tokens, emit frames
+// interpolated from first to last, and the last token's duration. `chosen`
+// must be sorted by `first` and must not overlap.
 void splice_vocabulary_replacements(const std::vector<VocabularyCandidate> & chosen,
                                     const VocabularyBias &                   bias,
                                     std::vector<TdtToken> &                  tokens);
