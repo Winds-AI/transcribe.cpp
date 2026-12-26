@@ -2796,6 +2796,11 @@ TRANSCRIBE_API void transcribe_word_init(struct transcribe_word * out);
  *
  * On out-of-range index all three follow the zero-init rule (0.0f, not
  * NaN); inspect `text != NULL` to distinguish a present row.
+ *
+ * A family that decodes tokens but does not time them (cohere_v2) keeps its
+ * token rows, with t0_ms == t1_ms == 0, only under
+ * TRANSCRIBE_TIMESTAMPS_AUTO; transcribe_returned_timestamp_kind still says
+ * which times are real.
  */
 struct transcribe_token {
     uint64_t     struct_size;

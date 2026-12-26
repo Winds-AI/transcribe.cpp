@@ -335,6 +335,15 @@ Implementation: `src/arch/cohere_v2/` (forward map:
   and `align.cpp` (SLEEF-exact exp/log/log1p, torchaudio forced_align tie
   rules, the boundary DP in f64). Alignment errors are logged; that piece has
   no words (reference behaviour).
+- Telemetry: under `TRANSCRIBE_TIMESTAMPS_AUTO` a run also returns token rows
+  with `p`, `entropy` and `margin` from each greedy step's logits. The model
+  does not time tokens, so their times are 0 and every explicit kind leaves the
+  rows out (and skips the logits readback).
+- `align_p` (AUTO and WORD) scores each label against blank, not by softmax.
+  The CTC head aligns well but does not transcribe: on clean speech the word
+  that was said trails other classes by tens of logits (2B), and in nano one
+  ordinary class (8834) leads every frame by hundreds, so the softmax posterior
+  (`exp(ctc.align.scores)`) of a correct word is about 0.
 - Long form: `split_audio_chunks_energy` (longform.cpp) = the reference
   splitter, always used above the single-pass limit (no off switch).
   Input contract: no hard input limit (`max_audio_ms = 0`); per-piece

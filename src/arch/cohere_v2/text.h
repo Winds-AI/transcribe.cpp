@@ -69,6 +69,16 @@ class TextProcessor {
                            std::vector<CtcWord> & words,
                            bool &                 label_error) const;
 
+    // The bytes one token spells, "▁" as a space and <0xNN> as that byte (which
+    // alone may not be valid UTF-8).
+    std::string token_text(int32_t id) const;
+
+    // For each of the n decoded ids, the index of its word in `words` (from
+    // map_to_ctc_labels on decode(ids)). The words are cut from a
+    // re-tokenization, so the two are lined up by the bytes they spell. -1 for
+    // specials, and for every id when the bytes differ.
+    std::vector<int> map_tokens_to_words(const int32_t * ids, size_t n, const std::vector<CtcWord> & words) const;
+
     bool is_special(int32_t id) const;
 
     int n_tokens() const { return static_cast<int>(tokens_.size()); }

@@ -40,6 +40,7 @@ namespace transcribe::cohere_v2 {
 struct CtcWord {
     std::string          text;
     std::vector<int32_t> labels;
+    std::string          raw;  // the bytes its pieces spell, "▁" as a space (`text` before Strip)
 };
 
 struct AlignParams {
@@ -55,6 +56,8 @@ struct AlignedWord {
     std::string text;
     int         start_frame = 0;
     int         end_frame   = 0;
+    int         source      = 0;     // index of its CtcWord
+    float       align_p     = 0.0f;  // mean CTC probability of its labels against blank, on their frames
 };
 
 // One run of identical non-blank labels on the forced-alignment path

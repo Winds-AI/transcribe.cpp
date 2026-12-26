@@ -1086,9 +1086,67 @@ std::string TextProcessor::decode(const int32_t * ids, size_t n) const {
     return py_strip(run_decoder(toks));
 }
 
+std::string TextProcessor::token_text(int32_t id) const {
+    std::string out;
+    if (id < 0 || static_cast<size_t>(id) >= tokens_.size()) {
+        return out;
+    }
+    const std::string & t = tokens_[id];
+    uint8_t             b = 0;
+    if (byte_token_value(t, b)) {
+        out.push_back(static_cast<char>(b));
+        return out;
+    }
+    for (size_t k = 0; k < t.size();) {
+        if (t.compare(k, 3, kWordStartUtf8) == 0) {
+            out.push_back(' ');
+            k += 3;
+        } else {
+            out.push_back(t[k++]);
+        }
+    }
+    return out;
+}
+
 // ---------------------------------------------------------------------------
 // CTC labels
 // ---------------------------------------------------------------------------
+
+std::vector<int> TextProcessor::map_tokens_to_words(const int32_t *              ids,
+                                                    size_t                       n,
+                                                    const std::vector<CtcWord> & words) const {
+    std::vector<int> out(n, -1);
+    std::string      spelled;  // by the words
+    std::vector<int> word_of;  // per byte of it
+    for (size_t w = 0; w < words.size(); ++w) {
+        spelled += words[w].raw;
+        word_of.resize(spelled.size(), static_cast<int>(w));
+    }
+    std::string         decoded;  // by the ids
+    std::vector<size_t> begin(n, std::string::npos);
+    for (size_t i = 0; i < n; ++i) {
+        if (!is_special(ids[i])) {
+            begin[i] = decoded.size();
+            decoded += token_text(ids[i]);
+        }
+    }
+    // decode() strips the transcript and encode() puts one "▁" back in front.
+    const size_t s0 = spelled.find_first_not_of(' ');
+    const size_t d0 = decoded.find_first_not_of(' ');
+    if (s0 == std::string::npos || d0 == std::string::npos) {
+        return out;
+    }
+    const size_t len = spelled.find_last_not_of(' ') + 1 - s0;
+    if (decoded.find_last_not_of(' ') + 1 - d0 != len || decoded.compare(d0, len, spelled, s0, len) != 0) {
+        return out;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        if (begin[i] != std::string::npos && begin[i] < d0 + len) {
+            out[i] = word_of[s0 + (std::max(begin[i], d0) - d0)];
+        }
+    }
+    return out;
+}
 
 void TextProcessor::map_to_ctc_labels(const std::string &    text,
                                       const std::string &    language,
@@ -1109,7 +1167,10 @@ void TextProcessor::map_to_ctc_labels(const std::string &    text,
     }
     for (const auto & g : groups) {
         CtcWord w;
-        w.text                 = tokens_to_string(g.data(), g.size());
+        w.text = tokens_to_string(g.data(), g.size());
+        for (int32_t id : g) {
+            w.raw += token_text(id);
+        }
         const std::string norm = normalize_ctc_text(w.text, true, language);
         if (!norm.empty()) {
             for (int32_t id : encode(norm)) {

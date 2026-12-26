@@ -681,9 +681,10 @@ AlignOutput align_row(const std::vector<CtcWord> & words,
     out.token_spans = detail::merge_tokens(path.data(), n_frames, blank_id);
 
     // 3. each word's span: its first label's start .. its last label's end.
-    std::vector<const CtcWord *> timed;
-    size_t                       next_span = 0;
-    for (const CtcWord & w : words) {
+    std::vector<AlignedWord> timed;
+    size_t                   next_span = 0;
+    for (size_t i = 0; i < words.size(); ++i) {
+        const CtcWord & w = words[i];
         if (w.labels.empty()) {
             continue;
         }
@@ -693,9 +694,25 @@ AlignOutput align_row(const std::vector<CtcWord> & words,
         }
         const CtcSpan & first = out.token_spans[next_span];
         const CtcSpan & last  = out.token_spans[next_span + w.labels.size() - 1];
-        next_span += w.labels.size();
-        timed.push_back(&w);
         out.anchors.emplace_back(first.start * sub, last.end * sub);
+        // Each label against blank on its own frames. Not the softmax posterior:
+        // this CTC head aligns but does not transcribe, and other classes outscore
+        // a correct label by so much that its posterior is about 0.
+        double p_sum = 0.0;
+        int    n_p   = 0;
+        for (size_t s = next_span; s < next_span + w.labels.size(); ++s) {
+            const CtcSpan & span = out.token_spans[s];
+            for (int t = span.start; t < span.end; ++t, ++n_p) {
+                const float * row = ctc_logits + static_cast<size_t>(t) * n_classes;
+                p_sum += 1.0 / (1.0 + std::exp(static_cast<double>(row[blank_id]) - row[span.label]));
+            }
+        }
+        next_span += w.labels.size();
+        AlignedWord aw;
+        aw.text    = w.text;
+        aw.source  = static_cast<int>(i);
+        aw.align_p = static_cast<float>(p_sum / n_p);
+        timed.push_back(std::move(aw));
     }
 
     // 4. log-sigmoid (f32) of the boundary logits, cast to f64, the last frame
@@ -717,14 +734,11 @@ AlignOutput align_row(const std::vector<CtcWord> & words,
         out.error = "infeasible word boundary placement";
         return out;
     }
-    out.words.reserve(timed.size());
     for (size_t w = 0; w < timed.size(); ++w) {
-        AlignedWord aw;
-        aw.text        = timed[w]->text;
-        aw.start_frame = boundaries[w].first;
-        aw.end_frame   = boundaries[w].second;
-        out.words.push_back(std::move(aw));
+        timed[w].start_frame = boundaries[w].first;
+        timed[w].end_frame   = boundaries[w].second;
     }
+    out.words = std::move(timed);
     return out;
 }
 
