@@ -49,6 +49,16 @@ struct transcribe_diarize_result {
      * During a stream a segment with t1_ms == processed_ms is still open. */
     int64_t  processed_ms;
     int32_t  n_segments; /* = transcribe_diarize_n_segments */
+    /* Shape of transcribe_diarize_probs: n_prob_frames rows (the whole clip
+     * after run, the frames that became final after feed or flush) of
+     * n_speakers values (= max_speakers), one row per frame_ms. */
+    int32_t  n_prob_frames;
+    int32_t  n_speakers;
+    /* Stream position of the first row, in frames: 0 after run, else the
+     * frames final before this call. Row i starts at (first_frame + i) *
+     * frame_ms. */
+    int64_t  first_frame;
+    double   frame_ms;
 };
 
 TRANSCRIBE_API void transcribe_diarize_info_init(struct transcribe_diarize_info * out);
@@ -128,6 +138,16 @@ TRANSCRIBE_API int               transcribe_diarize_n_segments(const struct tran
 TRANSCRIBE_API transcribe_status transcribe_diarize_get_segment(const struct transcribe_diarize_session * session,
                                                                 int                                       i,
                                                                 struct transcribe_speaker_segment *       out);
+
+/*
+ * Per-frame speaker probabilities of the last run, feed or flush, before the
+ * 0.5 cut that makes the segments: row-major [n_prob_frames][n_speakers] (see
+ * transcribe_diarize_result), column s being speaker_id s + 1. Speakers are
+ * scored independently, so a row does not sum to 1 and overlapping speech
+ * shows as several high values. NULL when there are none. Valid until the
+ * next run, begin, feed, flush or session free; do not free it.
+ */
+TRANSCRIBE_API const float * transcribe_diarize_probs(const struct transcribe_diarize_session * session);
 
 /* load_ms plus the stage times of the last run, begin, feed or flush. */
 TRANSCRIBE_API transcribe_status transcribe_diarize_get_timings(const struct transcribe_diarize_session * session,

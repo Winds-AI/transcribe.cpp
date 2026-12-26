@@ -31,6 +31,7 @@ reexported!(
     DiarizeExtension,
     DiarizeInfo,
     DiarizeOptions,
+    DiarizeProbs,
     DiarizeSessionOptions,
     DiarizeUpdate,
     ErrorKind,

@@ -13,7 +13,7 @@ import ctypes as _c
 # Stable digest of the ABI surface below (structs, enums, macros, layout,
 # prototypes). A native provider package echoes this back so the API
 # package can reject an ABI-mismatched provider before dlopen.
-PUBLIC_HEADER_HASH = "8e9d2525499971d2"
+PUBLIC_HEADER_HASH = "b7de35223abe4fa4"
 
 # === enum constants ===
 TRANSCRIBE_OK = 0
@@ -278,7 +278,7 @@ transcribe_speaker_segment._fields_ = [("struct_size", _c.c_uint64), ("t0_ms", _
 transcribe_diarize_info._fields_ = [("struct_size", _c.c_uint64), ("sample_rate", _c.c_int32), ("max_speakers", _c.c_int32), ("supports_streaming", _c.c_bool)]
 transcribe_diarize_session_params._fields_ = [("struct_size", _c.c_uint64), ("n_threads", _c.c_int32)]
 transcribe_diarize_params._fields_ = [("struct_size", _c.c_uint64), ("family", _c.POINTER(transcribe_ext))]
-transcribe_diarize_result._fields_ = [("struct_size", _c.c_uint64), ("processed_ms", _c.c_int64), ("n_segments", _c.c_int32)]
+transcribe_diarize_result._fields_ = [("struct_size", _c.c_uint64), ("processed_ms", _c.c_int64), ("n_segments", _c.c_int32), ("n_prob_frames", _c.c_int32), ("n_speakers", _c.c_int32), ("first_frame", _c.c_int64), ("frame_ms", _c.c_double)]
 transcribe_langid_info._fields_ = [("struct_size", _c.c_uint64), ("sample_rate", _c.c_int32), ("n_labels", _c.c_int32), ("min_audio_ms", _c.c_int32), ("max_audio_ms", _c.c_int32)]
 transcribe_langid_session_params._fields_ = [("struct_size", _c.c_uint64), ("n_threads", _c.c_int32)]
 transcribe_langid_params._fields_ = [("struct_size", _c.c_uint64), ("allowed", _c.POINTER(_c.c_char_p)), ("n_allowed", _c.c_int32)]
@@ -363,7 +363,7 @@ STRUCT_LAYOUT = {
     'transcribe_diarize_info': {'size': 24, 'align': 8, 'offsets': {'struct_size': 0, 'sample_rate': 8, 'max_speakers': 12, 'supports_streaming': 16}},
     'transcribe_diarize_session_params': {'size': 16, 'align': 8, 'offsets': {'struct_size': 0, 'n_threads': 8}},
     'transcribe_diarize_params': {'size': 16, 'align': 8, 'offsets': {'struct_size': 0, 'family': 8}},
-    'transcribe_diarize_result': {'size': 24, 'align': 8, 'offsets': {'struct_size': 0, 'processed_ms': 8, 'n_segments': 16}},
+    'transcribe_diarize_result': {'size': 48, 'align': 8, 'offsets': {'struct_size': 0, 'processed_ms': 8, 'n_segments': 16, 'n_prob_frames': 20, 'n_speakers': 24, 'first_frame': 32, 'frame_ms': 40}},
     'transcribe_langid_info': {'size': 24, 'align': 8, 'offsets': {'struct_size': 0, 'sample_rate': 8, 'n_labels': 12, 'min_audio_ms': 16, 'max_audio_ms': 20}},
     'transcribe_langid_session_params': {'size': 16, 'align': 8, 'offsets': {'struct_size': 0, 'n_threads': 8}},
     'transcribe_langid_params': {'size': 24, 'align': 8, 'offsets': {'struct_size': 0, 'allowed': 8, 'n_allowed': 16}},
@@ -464,6 +464,8 @@ def configure(lib):
     lib.transcribe_diarize_n_segments.argtypes = [_c.c_void_p]
     lib.transcribe_diarize_params_init.restype = None
     lib.transcribe_diarize_params_init.argtypes = [_c.POINTER(transcribe_diarize_params)]
+    lib.transcribe_diarize_probs.restype = _c.POINTER(_c.c_float)
+    lib.transcribe_diarize_probs.argtypes = [_c.c_void_p]
     lib.transcribe_diarize_result_init.restype = None
     lib.transcribe_diarize_result_init.argtypes = [_c.POINTER(transcribe_diarize_result)]
     lib.transcribe_diarize_run.restype = _c.c_int

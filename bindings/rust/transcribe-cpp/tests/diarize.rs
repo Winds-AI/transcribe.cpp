@@ -151,9 +151,14 @@ fn diarize_stream_equals_run() {
     let high = preset(SortformerPreset::HighLatency);
     let mut diarize = model.diarize_session().unwrap();
     let reference = turns(&diarize.run(&pcm, &high).unwrap());
+    let whole = diarize.probs().unwrap();
+    assert_eq!((whole.first_frame, whole.frame_ms), (0, 80.0));
+    assert!(!whole.probs.is_empty() && whole.probs.len() % whole.n_speakers == 0);
+    assert!(whole.probs.iter().all(|p| (0.0..=1.0).contains(p)));
 
     let mut stream = diarize.stream(&high).unwrap();
     let mut prev = DiarizeUpdate::default();
+    let mut probs: Vec<f32> = Vec::new();
     // Empty, 1-sample, odd and regular pieces.
     let sizes = [0usize, 1, 2768, 4097, 0, 1, 16000];
     let (mut pos, mut i) = (0, 0);
@@ -161,6 +166,9 @@ fn diarize_stream_equals_run() {
         let end = (pos + sizes[i % sizes.len()]).min(pcm.len());
         let update = stream.feed(&pcm[pos..end]).unwrap();
         (pos, i) = (end, i + 1);
+        let delta = stream.probs().unwrap();
+        assert_eq!(delta.first_frame as usize * whole.n_speakers, probs.len());
+        probs.extend(delta.probs);
         assert!(update.processed_ms >= prev.processed_ms);
         let now = turns(&update.segments);
         for (t0, t1, spk) in turns(&prev.segments) {
@@ -176,6 +184,8 @@ fn diarize_stream_equals_run() {
     let last = stream.flush().unwrap();
     assert_eq!(turns(&last.segments), reference);
     assert_eq!(last.processed_ms, pcm.len() as i64 * 1000 / 16000);
+    probs.extend(stream.probs().unwrap().probs);
+    assert_eq!(probs, whole.probs);
     assert_invalid(stream.feed(&pcm[..160]));
     assert_invalid(stream.flush());
 }

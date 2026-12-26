@@ -5,8 +5,8 @@
 
 use transcribe_cpp::{
     Backend, Capabilities, CommitPolicy, DeviceType, Diarize, DiarizeExtension, DiarizeInfo,
-    DiarizeOptions, DiarizeSessionOptions, DiarizeUpdate, ExtSlot, Feature, Itn, KvType,
-    LangIdCandidate, LangIdInfo, LangIdOptions, LangIdResult, LangIdSessionOptions,
+    DiarizeOptions, DiarizeProbs, DiarizeSessionOptions, DiarizeUpdate, ExtSlot, Feature, Itn,
+    KvType, LangIdCandidate, LangIdInfo, LangIdOptions, LangIdResult, LangIdSessionOptions,
     MoonshineStreamingOptions, Nemotron3DiarDiarizeOptions, Nemotron3DiarPreset,
     ParakeetBufferedStreamOptions, ParakeetStreamOptions, Pnc, Role, Roles, RunExtension,
     RunOptions, Segment, SessionLimits, SessionOptions, SortformerDiarizeOptions, SortformerPreset,
@@ -47,6 +47,7 @@ fn plain_data_types_are_serializable() {
     assert_serde::<TurnOptions>();
     // Results.
     assert_serde::<DiarizeInfo>();
+    assert_serde::<DiarizeProbs>();
     assert_serde::<DiarizeUpdate>();
     assert_serde::<LangIdInfo>();
     assert_serde::<VadInfo>();

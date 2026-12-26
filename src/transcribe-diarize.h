@@ -31,20 +31,6 @@ struct DiarizeSegmentBuilder {
     int64_t end_ms() const;  // llround(n_frames * frame_ms)
 };
 
-}  // namespace transcribe
-
-struct transcribe_diarize_session : transcribe::SessionCore {
-    std::vector<transcribe::SpeakerSegmentEntry> segments;  // last result's rows
-    int64_t                                      processed_ms = 0;
-
-    // Live stream (begin .. flush / reset / run / failure).
-    bool                              stream_live    = false;
-    int64_t                           stream_samples = 0;  // samples fed since begin
-    transcribe::DiarizeSegmentBuilder stream_segments;
-};
-
-namespace transcribe {
-
 // Family output, row-major [n_frames, n_speakers]: the whole clip for run, the
 // frames that became final for a feed / flush (n_speakers, frame_ms always set).
 struct DiarizeProbs {
@@ -53,6 +39,22 @@ struct DiarizeProbs {
     int                n_speakers = 0;
     double             frame_ms   = 0.0;
 };
+
+}  // namespace transcribe
+
+struct transcribe_diarize_session : transcribe::SessionCore {
+    std::vector<transcribe::SpeakerSegmentEntry> segments;         // last result's rows
+    int64_t                                      processed_ms = 0;
+    transcribe::DiarizeProbs                     probs;            // last call's rows
+    int64_t                                      first_frame = 0;  // stream position of probs row 0
+
+    // Live stream (begin .. flush / reset / run / failure).
+    bool                              stream_live    = false;
+    int64_t                           stream_samples = 0;  // samples fed since begin
+    transcribe::DiarizeSegmentBuilder stream_segments;
+};
+
+namespace transcribe {
 
 struct DiarizeOps {
     int (*max_speakers)(const transcribe_model * model);

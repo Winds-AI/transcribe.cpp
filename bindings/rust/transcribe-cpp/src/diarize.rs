@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use transcribe_cpp_sys as sys;
 use transcribe_cpp_types::{
-    DiarizeOptions, DiarizeSessionOptions, DiarizeUpdate, SpeakerSegment, Timings,
+    DiarizeOptions, DiarizeProbs, DiarizeSessionOptions, DiarizeUpdate, SpeakerSegment, Timings,
 };
 
 use crate::cancel::{abort_trampoline, CancelToken};
@@ -138,6 +138,12 @@ impl DiarizeSession {
         })
     }
 
+    /// Per-frame speaker probabilities behind the last [`run`](Self::run)'s
+    /// segments. Empty before any run and after one that failed.
+    pub fn probs(&self) -> Result<DiarizeProbs> {
+        copy_probs(self.ptr)
+    }
+
     /// Load time plus the last run, begin, feed or flush (`decode_ms` is 0).
     pub fn timings(&self) -> Timings {
         let mut raw: sys::transcribe_timings = unsafe { std::mem::zeroed() };
@@ -159,13 +165,34 @@ fn copy_segments(ptr: *mut sys::transcribe_diarize_session) -> Vec<SpeakerSegmen
         .collect()
 }
 
-fn copy_update(ptr: *mut sys::transcribe_diarize_session) -> Result<DiarizeUpdate> {
+fn get_result(ptr: *mut sys::transcribe_diarize_session) -> Result<sys::transcribe_diarize_result> {
     let mut raw: sys::transcribe_diarize_result = unsafe { std::mem::zeroed() };
     unsafe { sys::transcribe_diarize_result_init(&mut raw) };
     check(
         unsafe { sys::transcribe_diarize_get_result(ptr, &mut raw) },
         "diarize get result",
     )?;
+    Ok(raw)
+}
+
+fn copy_probs(ptr: *mut sys::transcribe_diarize_session) -> Result<DiarizeProbs> {
+    let raw = get_result(ptr)?;
+    let mut out = DiarizeProbs::default();
+    out.n_speakers = raw.n_speakers as usize;
+    out.first_frame = raw.first_frame;
+    out.frame_ms = raw.frame_ms;
+    let data = unsafe { sys::transcribe_diarize_probs(ptr) };
+    if !data.is_null() {
+        let len = raw.n_prob_frames as usize * out.n_speakers;
+        // SAFETY: the native buffer holds n_prob_frames * n_speakers values and
+        // stays put until the next mutating call, which needs `&mut` access.
+        out.probs = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
+    }
+    Ok(out)
+}
+
+fn copy_update(ptr: *mut sys::transcribe_diarize_session) -> Result<DiarizeUpdate> {
+    let raw = get_result(ptr)?;
     let mut update = DiarizeUpdate::default();
     update.segments = copy_segments(ptr);
     debug_assert_eq!(update.segments.len(), raw.n_segments as usize);
@@ -250,6 +277,13 @@ impl DiarizeStream<'_> {
             self.note_result(&result);
         }
         result
+    }
+
+    /// Per-frame speaker probabilities of the frames the last
+    /// [`feed`](Self::feed) or [`flush`](Self::flush) made final; all of them
+    /// together equal [`DiarizeSession::probs`] after a run on the same audio.
+    pub fn probs(&self) -> Result<DiarizeProbs> {
+        copy_probs(self.session.ptr)
     }
 
     /// End the stream and drop its pending audio. Idempotent.

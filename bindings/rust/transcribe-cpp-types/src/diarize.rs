@@ -45,6 +45,28 @@ pub struct DiarizeOptions {
     pub family: Option<DiarizeExtension>,
 }
 
+/// Per-frame speaker probabilities of the last run, feed or flush, before the
+/// 0.5 cut that makes the segments (`transcribe_cpp::DiarizeSession::probs`).
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
+pub struct DiarizeProbs {
+    /// Row-major `[frame][speaker]`; column `s` is `speaker_id` `s + 1`.
+    /// Speakers are scored independently: a row does not sum to 1.
+    pub probs: Vec<f32>,
+    /// Values per row.
+    pub n_speakers: usize,
+    /// Stream position of the first row, in frames: 0 after a run; for a feed
+    /// or flush, the frames final before the call.
+    pub first_frame: i64,
+    /// Row `i` starts at `(first_frame + i) * frame_ms`.
+    pub frame_ms: f64,
+}
+
 /// Every turn since a diarization stream began (`DiarizeStream::feed` / `flush`).
 /// A turn with `t1_ms == processed_ms` is still open; the rest are final. After
 /// `flush` all are closed and equal a run over the same audio.

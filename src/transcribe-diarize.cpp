@@ -10,6 +10,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <utility>
 
 using transcribe::api_guard_status;
 using transcribe::api_guard_void;
@@ -69,6 +70,8 @@ transcribe_status validate_params(const transcribe_diarize_session * session,
 void clear_result(transcribe_diarize_session * s) {
     s->segments.clear();
     s->processed_ms = 0;
+    s->probs        = {};
+    s->first_frame  = 0;
     s->t_mel_us     = 0;
     s->t_encode_us  = 0;
     s->t_decode_us  = 0;
@@ -98,8 +101,15 @@ struct StreamFailureGuard {
     }
 };
 
-void publish_delta(transcribe_diarize_session * s, const transcribe::DiarizeProbs & delta) {
+// Adds the delta's rows to the turns and keeps them as the call's probabilities.
+void push_delta(transcribe_diarize_session * s, transcribe::DiarizeProbs && delta) {
+    s->first_frame = s->stream_segments.n_frames;
     s->stream_segments.push(delta.probs.data(), delta.n_frames, delta.n_speakers, delta.frame_ms);
+    s->probs = std::move(delta);
+}
+
+void publish_delta(transcribe_diarize_session * s, transcribe::DiarizeProbs && delta) {
+    push_delta(s, std::move(delta));
     std::vector<transcribe::SpeakerSegmentEntry> rows;
     s->stream_segments.snapshot(rows);
     s->segments.swap(rows);
@@ -288,6 +298,7 @@ static transcribe_status diarize_run_impl(transcribe_diarize_session *      sess
     transcribe::probs_to_segments(out.probs.data(), out.n_frames, out.n_speakers, out.frame_ms, segments);
     session->segments.swap(segments);
     session->processed_ms = samples_to_ms(n_samples);
+    session->probs        = std::move(out);
     return TRANSCRIBE_OK;
 }
 
@@ -344,7 +355,7 @@ static transcribe_status diarize_stream_feed_impl(transcribe_diarize_session * s
         return st;
     }
     session->stream_samples += n_samples;
-    publish_delta(session, delta);
+    publish_delta(session, std::move(delta));
     failure.complete = true;
     return TRANSCRIBE_OK;
 }
@@ -369,7 +380,7 @@ static transcribe_status diarize_stream_flush_impl(transcribe_diarize_session * 
     if (const auto st = ops->stream_flush(session, delta); st != TRANSCRIBE_OK) {
         return st;
     }
-    session->stream_segments.push(delta.probs.data(), delta.n_frames, delta.n_speakers, delta.frame_ms);
+    push_delta(session, std::move(delta));
     session->stream_segments.close();
     std::vector<transcribe::SpeakerSegmentEntry> rows;
     session->stream_segments.snapshot(rows);
@@ -409,11 +420,19 @@ extern "C" transcribe_status transcribe_diarize_get_result(const struct transcri
         return st;
     }
     transcribe_diarize_result staged{};
-    staged.struct_size  = out->struct_size;
-    staged.processed_ms = session->processed_ms;
-    staged.n_segments   = static_cast<int32_t>(session->segments.size());
+    staged.struct_size   = out->struct_size;
+    staged.processed_ms  = session->processed_ms;
+    staged.n_segments    = static_cast<int32_t>(session->segments.size());
+    staged.n_prob_frames = session->probs.n_frames;
+    staged.n_speakers    = session->probs.n_speakers;
+    staged.first_frame   = session->first_frame;
+    staged.frame_ms      = session->probs.frame_ms;
     copy_out_prefix(out, &staged, out->struct_size, sizeof(staged));
     return TRANSCRIBE_OK;
+}
+
+extern "C" const float * transcribe_diarize_probs(const struct transcribe_diarize_session * session) {
+    return session != nullptr && session->probs.n_frames > 0 ? session->probs.probs.data() : nullptr;
 }
 
 extern "C" transcribe_status transcribe_diarize_get_timings(const struct transcribe_diarize_session * session,

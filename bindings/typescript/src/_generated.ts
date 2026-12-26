@@ -11,7 +11,7 @@
 // Stable digest of the ABI surface (structs, enums, macros, layout,
 // prototypes), computed by the Python oracle and pinned here so a header
 // ABI change turns this binding's drift check red for conscious review.
-export const PUBLIC_HEADER_HASH = "8e9d2525499971d2";
+export const PUBLIC_HEADER_HASH = "b7de35223abe4fa4";
 
 // === enum constants ===
 export const TRANSCRIBE_OK = 0;
@@ -190,7 +190,7 @@ export const STRUCT_LAYOUT: Record<string, StructLayout> = {
   'transcribe_diarize_info': { size: 24, align: 8, offsets: {'struct_size': 0, 'sample_rate': 8, 'max_speakers': 12, 'supports_streaming': 16} },
   'transcribe_diarize_session_params': { size: 16, align: 8, offsets: {'struct_size': 0, 'n_threads': 8} },
   'transcribe_diarize_params': { size: 16, align: 8, offsets: {'struct_size': 0, 'family': 8} },
-  'transcribe_diarize_result': { size: 24, align: 8, offsets: {'struct_size': 0, 'processed_ms': 8, 'n_segments': 16} },
+  'transcribe_diarize_result': { size: 48, align: 8, offsets: {'struct_size': 0, 'processed_ms': 8, 'n_segments': 16, 'n_prob_frames': 20, 'n_speakers': 24, 'first_frame': 32, 'frame_ms': 40} },
   'transcribe_langid_info': { size: 24, align: 8, offsets: {'struct_size': 0, 'sample_rate': 8, 'n_labels': 12, 'min_audio_ms': 16, 'max_audio_ms': 20} },
   'transcribe_langid_session_params': { size: 16, align: 8, offsets: {'struct_size': 0, 'n_threads': 8} },
   'transcribe_langid_params': { size: 24, align: 8, offsets: {'struct_size': 0, 'allowed': 8, 'n_allowed': 16} },
@@ -275,7 +275,7 @@ export function defineTypes(koffi: any): Record<string, any> {
   T['transcribe_diarize_info'] = koffi.struct({ struct_size: 'uint64_t', sample_rate: 'int32_t', max_speakers: 'int32_t', supports_streaming: 'bool' });
   T['transcribe_diarize_session_params'] = koffi.struct({ struct_size: 'uint64_t', n_threads: 'int32_t' });
   T['transcribe_diarize_params'] = koffi.struct({ struct_size: 'uint64_t', family: 'void *' });
-  T['transcribe_diarize_result'] = koffi.struct({ struct_size: 'uint64_t', processed_ms: 'int64_t', n_segments: 'int32_t' });
+  T['transcribe_diarize_result'] = koffi.struct({ struct_size: 'uint64_t', processed_ms: 'int64_t', n_segments: 'int32_t', n_prob_frames: 'int32_t', n_speakers: 'int32_t', first_frame: 'int64_t', frame_ms: 'double' });
   T['transcribe_langid_info'] = koffi.struct({ struct_size: 'uint64_t', sample_rate: 'int32_t', n_labels: 'int32_t', min_audio_ms: 'int32_t', max_audio_ms: 'int32_t' });
   T['transcribe_langid_session_params'] = koffi.struct({ struct_size: 'uint64_t', n_threads: 'int32_t' });
   T['transcribe_langid_params'] = koffi.struct({ struct_size: 'uint64_t', allowed: 'void *', n_allowed: 'int32_t' });
@@ -340,6 +340,7 @@ export const FUNCTION_SIGNATURES: Record<string, FnSig> = {
   'transcribe_diarize_info_init': { ret: 'void', args: ['struct transcribe_diarize_info *'] },
   'transcribe_diarize_n_segments': { ret: 'int', args: ['const struct transcribe_diarize_session *'] },
   'transcribe_diarize_params_init': { ret: 'void', args: ['struct transcribe_diarize_params *'] },
+  'transcribe_diarize_probs': { ret: 'const float *', args: ['const struct transcribe_diarize_session *'] },
   'transcribe_diarize_result_init': { ret: 'void', args: ['struct transcribe_diarize_result *'] },
   'transcribe_diarize_run': { ret: 'transcribe_status', args: ['struct transcribe_diarize_session *', 'const float *', 'int', 'const struct transcribe_diarize_params *'] },
   'transcribe_diarize_session_free': { ret: 'void', args: ['struct transcribe_diarize_session *'] },

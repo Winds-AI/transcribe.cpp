@@ -319,6 +319,60 @@ transcribe_diarize_result get_result(const transcribe_diarize_session * s) {
     return r;
 }
 
+// The last call's probabilities, copied out.
+std::vector<float> get_probs(const transcribe_diarize_session * s) {
+    const transcribe_diarize_result r = get_result(s);
+    const float *                   p = transcribe_diarize_probs(s);
+    CHECK((p == nullptr) == (r.n_prob_frames == 0));
+    return p == nullptr ? std::vector<float>() :
+                          std::vector<float>(p, p + static_cast<size_t>(r.n_prob_frames) * r.n_speakers);
+}
+
+// The probabilities follow the segments: whole clip after run, per-call rows
+// on a stream (concatenating to run's), cleared and kept with them.
+void test_probs() {
+    CHECK(transcribe_diarize_probs(nullptr) == nullptr);
+    Fixture f;
+    CHECK(get_probs(f.session).empty() && get_result(f.session).n_speakers == 0);
+    CHECK(f.run() == TRANSCRIBE_OK);
+    CHECK(get_probs(f.session) == std::vector<float>({ 0.1f, 0.0f, 0.9f, 0.0f, 0.8f, 0.7f, 0.2f, 0.6f }));
+    transcribe_diarize_result r = get_result(f.session);
+    CHECK(r.n_prob_frames == 4 && r.n_speakers == 2 && r.first_frame == 0 && r.frame_ms == 80.0);
+    CHECK(transcribe_diarize_run(f.session, nullptr, 0, nullptr) == TRANSCRIBE_ERR_INVALID_ARG);
+    CHECK(get_probs(f.session).size() == 8);  // rejected input keeps them
+    g_run_status = TRANSCRIBE_ERR_ABORTED;
+    CHECK(f.run() == TRANSCRIBE_ERR_ABORTED);
+    g_run_status = TRANSCRIBE_OK;
+    CHECK(get_probs(f.session).empty());
+
+    // A caller built before the fields existed: nothing past its size written.
+    CHECK(f.run() == TRANSCRIBE_OK);
+    r             = get_result(f.session);
+    r.struct_size = offsetof(transcribe_diarize_result, n_prob_frames);
+    r.first_frame = -7;
+    r.frame_ms    = -7.0;
+    CHECK(transcribe_diarize_get_result(f.session, &r) == TRANSCRIBE_OK);
+    CHECK(r.n_segments == 2 && r.first_frame == -7 && r.frame_ms == -7.0);
+
+    Fixture whole(&k_stream_arch);
+    CHECK(transcribe_diarize_run(whole.session, whole.pcm.data(), 5 * 160 + 50, nullptr) == TRANSCRIBE_OK);
+    Fixture live(&k_stream_arch);
+    CHECK(transcribe_diarize_stream_begin(live.session, nullptr) == TRANSCRIBE_OK);
+    CHECK(get_probs(live.session).empty());
+    std::vector<float> joined;
+    for (int n : { 160, 50, 3 * 160 + 110, 50 }) {
+        CHECK(transcribe_diarize_stream_feed(live.session, live.pcm.data(), n) == TRANSCRIBE_OK);
+        CHECK(get_result(live.session).first_frame == static_cast<int64_t>(joined.size() / 2));
+        const std::vector<float> delta = get_probs(live.session);
+        joined.insert(joined.end(), delta.begin(), delta.end());
+    }
+    CHECK(transcribe_diarize_stream_flush(live.session) == TRANSCRIBE_OK);
+    CHECK(get_result(live.session).first_frame == 5 && get_result(live.session).n_prob_frames == 1);
+    const std::vector<float> tail = get_probs(live.session);
+    joined.insert(joined.end(), tail.begin(), tail.end());
+    CHECK(joined.size() == 12 && joined == get_probs(whole.session));
+}
+
 bool rows_equal(const transcribe_diarize_session * a, const transcribe_diarize_session * b) {
     const int n = transcribe_diarize_n_segments(a);
     if (n != transcribe_diarize_n_segments(b)) {
@@ -462,6 +516,7 @@ int main() {
     test_run_and_accessors();
     test_pre_clear_rejections_preserve_result();
     test_segment_builder();
+    test_probs();
     test_stream_not_implemented();
     test_stream_lifecycle();
 

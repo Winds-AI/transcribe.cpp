@@ -32,6 +32,27 @@ Segments are grouped by speaker, time-ordered within a speaker, and may
 overlap across speakers. Speaker ids start at 1 in order of first appearance.
 CLI: `transcribe-cli -m sortformer.gguf meeting.wav [--diar-preset low_latency]`.
 
+## Frame probabilities
+
+The segments are runs of frames above 0.5. `transcribe_diarize_probs` returns
+the probabilities behind them, so a caller can use its own threshold, see how
+sure a turn is, or tell overlap from a hand-over:
+
+```c
+struct transcribe_diarize_result r;
+transcribe_diarize_result_init(&r);
+transcribe_diarize_get_result(d, &r);
+const float * p = transcribe_diarize_probs(d);  /* session-owned */
+for (int f = 0; f < r.n_prob_frames; ++f) {
+    double t_ms = (r.first_frame + f) * r.frame_ms;      /* 80 ms Sortformer, 10 ms Nemotron-3 */
+    float  p1   = p[f * r.n_speakers + 0];               /* speaker_id 1 */
+}
+```
+
+Speakers are scored independently: a row does not sum to 1. After a feed or
+flush the rows are only the frames that call made final; joined over a stream
+they equal the run's. Rust: `DiarizeSession::probs` / `DiarizeStream::probs`.
+
 ## Streaming
 
 When `transcribe_diarize_info::supports_streaming` is set (otherwise the
