@@ -720,13 +720,16 @@ struct EncodeOptions {
     const char * parity_suffix = nullptr;
 };
 
+// Encodes one piece of audio into `n_rows` results: one per speaker row.
 transcribe_status encode_piece(CohereV2Session *     s,
                                CohereV2Model *       m,
                                const float *         pcm,
                                size_t                n_samples,
                                const EncodeOptions & opt,
-                               Encoded &             out) {
-    const HParams & hp = m->hparams;
+                               Encoded *             rows,
+                               int                   n_rows) {
+    Encoded &       out = rows[0];
+    const HParams & hp  = m->hparams;
     if (n_samples < static_cast<size_t>(2 * hp.fe_hop_length)) {
         // Per-feature normalization needs >= 2 valid mel frames (variance /
         // (L - 1)); the reference produces NaN features below that.
@@ -785,6 +788,7 @@ transcribe_status encode_piece(CohereV2Session *     s,
     EncoderConfig cfg;
     cfg.n_mel_frames = T_mel;
     cfg.n_mel_valid  = out.n_mel_valid;
+    cfg.n_rows       = n_rows;
     cfg.heads        = opt.heads;
     cfg.dump_level   = opt.dump;
     cfg.long_form    = opt.long_form;
@@ -832,19 +836,29 @@ transcribe_status encode_piece(CohereV2Session *     s,
         st != TRANSCRIBE_OK) {
         return st;
     }
-    out.enc_us = ggml_time_us() - t_enc0;
+    const int64_t enc_us = ggml_time_us() - t_enc0;
 
-    const int D = hp.dec_d_model;
-    out.enc_dec.resize(static_cast<size_t>(D) * out.T_valid);
-    ggml_backend_tensor_get(eg.enc_dec_out, out.enc_dec.data(), 0, out.enc_dec.size() * sizeof(float));
-    if (opt.heads) {
-        out.ctc.resize(static_cast<size_t>(hp.ctc_n_classes) * out.T_full);
-        ggml_backend_tensor_get(eg.ctc_logits, out.ctc.data(), 0, out.ctc.size() * sizeof(float));
-        out.wbh.resize(static_cast<size_t>(2) * out.n_mel_valid);
-        ggml_backend_tensor_get(eg.wbh_logits, out.wbh.data(), 0, out.wbh.size() * sizeof(float));
-    } else {
-        out.ctc.clear();
-        out.wbh.clear();
+    const int D        = hp.dec_d_model;
+    auto      read_row = [](ggml_tensor * t, int row, size_t n, std::vector<float> & to) {
+        to.resize(n);
+        ggml_backend_tensor_get(t, to.data(), static_cast<size_t>(row) * t->nb[2], n * sizeof(float));
+    };
+    for (int g = 0; g < n_rows; ++g) {
+        Encoded & r = rows[g];
+        if (g > 0) {
+            r.n_mel_valid = out.n_mel_valid;
+            r.T_full      = out.T_full;
+            r.T_valid     = out.T_valid;
+        }
+        r.enc_us = enc_us / n_rows;
+        read_row(eg.enc_dec_out, g, static_cast<size_t>(D) * out.T_valid, r.enc_dec);
+        if (opt.heads) {
+            read_row(eg.ctc_logits, g, static_cast<size_t>(hp.ctc_n_classes) * out.T_full, r.ctc);
+            read_row(eg.wbh_logits, g, static_cast<size_t>(2) * out.n_mel_valid, r.wbh);
+        } else {
+            r.ctc.clear();
+            r.wbh.clear();
+        }
     }
 
     if (dump_rope) {
@@ -1483,7 +1497,7 @@ transcribe_status transcribe_one(CohereV2Session * s,
         eo.dump              = dump;
         eo.long_form         = long_form;
         eo.parity_suffix     = (!long_form && dump != DumpLevel::None) ? "" : nullptr;
-        transcribe_status st = encode_piece(s, m, pcm + sp.start, sp.end - sp.start, eo, enc);
+        transcribe_status st = encode_piece(s, m, pcm + sp.start, sp.end - sp.start, eo, &enc, 1);
         if (st == TRANSCRIBE_ERR_INVALID_ARG && long_form && pieces.size() > 0) {
             // A trailing sliver shorter than two mel frames: nothing to
             // transcribe (the reference would feed NaN features).
@@ -1691,7 +1705,7 @@ transcribe_status run_batch(transcribe_session *          session,
         eo.heads             = rc.want_words();
         const std::string sf = ".b" + std::to_string(b);
         eo.parity_suffix     = sf.c_str();
-        const auto st        = encode_piece(s, m, pcm[b], static_cast<size_t>(n_samples[b]), eo, encs[b]);
+        const auto st        = encode_piece(s, m, pcm[b], static_cast<size_t>(n_samples[b]), eo, &encs[b], 1);
         if (st != TRANSCRIBE_OK) {
             results[b].status = st;
             done[b]           = 1;

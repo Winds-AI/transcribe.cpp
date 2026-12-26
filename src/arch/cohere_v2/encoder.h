@@ -36,6 +36,7 @@ int subsample_length(int l, const HParams & hp);
 struct EncoderConfig {
     int       n_mel_frames = 0;      // T_mel
     int       n_mel_valid  = 0;      // L
+    int       n_rows       = 1;      // G: speaker rows encoded from this one mel
     bool      heads        = false;  // CTC + boundary heads
     DumpLevel dump_level   = DumpLevel::None;
     bool      long_form    = false;  // long-form dump set (enc.final, ctc.logits, wbh.logits)
@@ -69,9 +70,9 @@ struct EncoderGraph {
     std::vector<int>           sub_valid;
 
     // Outputs.
-    ggml_tensor * enc_dec_out = nullptr;  // [D, T_full]
-    ggml_tensor * ctc_logits  = nullptr;  // [n_classes, T_full] (heads)
-    ggml_tensor * wbh_logits  = nullptr;  // [2, L] (heads)
+    ggml_tensor * enc_dec_out = nullptr;  // [D, T_full, G]
+    ggml_tensor * ctc_logits  = nullptr;  // [n_classes, T_full, G] (heads)
+    ggml_tensor * wbh_logits  = nullptr;  // [2, L, G] (heads)
 
     int T_full  = 0;
     int T_valid = 0;

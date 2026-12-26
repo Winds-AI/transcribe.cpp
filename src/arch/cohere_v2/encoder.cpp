@@ -94,7 +94,7 @@ ggml_tensor * pointwise_n1(ggml_context * ctx, ggml_tensor * a, ggml_tensor * b)
     return ggml_reshape_4d(ctx, r, W, H, a->ne[3], 1);
 }
 
-// Metal: Conv1d over channel-fastest frames x [IC, L] -> [OC, L] (stride 1,
+// Metal: Conv1d over channel-fastest frames x [IC, L, G] -> [OC, L, G] (stride 1,
 // symmetric zero padding) as K matmuls of shifted views, summed in f32. ggml
 // Metal's 1-D im2col took ~4 ms per boundary-head conv on jfk (M1), and the
 // channel-fastest layout drops the two transposes around it. (ggml's direct
@@ -107,8 +107,8 @@ ggml_tensor * conv1d_taps(ggml_context * ctx, ggml_tensor * k, ggml_tensor * x, 
     for (int64_t j = 0; j < K; ++j) {
         // tap j: kernel[j, :, :] as [IC, OC]; frames j*dil .. j*dil + L - 1.
         ggml_tensor * wj = ggml_view_2d(ctx, kt, IC, OC, kt->nb[1], j * kt->nb[2]);
-        ggml_tensor * xj = ggml_view_2d(ctx, xp, IC, L, xp->nb[1], j * dil * xp->nb[1]);
-        ggml_tensor * yj = ggml_mul_mat(ctx, wj, xj);  // [OC, L]
+        ggml_tensor * xj = ggml_view_3d(ctx, xp, IC, L, xp->ne[2], xp->nb[1], xp->nb[2], j * dil * xp->nb[1]);
+        ggml_tensor * yj = ggml_mul_mat(ctx, wj, xj);  // [OC, L, G]
         acc              = acc == nullptr ? yj : ggml_add(ctx, acc, yj);
     }
     return acc;
@@ -142,13 +142,16 @@ struct Builder {
     }
 
     // M apply_rotary_pos_emb: x * cos + rotate_half(x) * sin, rotate_half(x) =
-    // cat(-x2, x1) over the head dim. x [hd, H, T] contiguous; cos / sin
-    // [hd, 1, T] broadcast over heads.
+    // cat(-x2, x1) over the head dim. x [hd, H, T, G] contiguous; cos / sin
+    // [hd, 1, T] broadcast over heads and rows.
     ggml_tensor * rope(ggml_tensor * x, ggml_tensor * cos3, ggml_tensor * sin3) {
         const int64_t half = x->ne[0] / 2;
-        ggml_tensor * x1   = ggml_view_3d(ctx, x, half, x->ne[1], x->ne[2], x->nb[1], x->nb[2], 0);
-        ggml_tensor * x2   = ggml_view_3d(ctx, x, half, x->ne[1], x->ne[2], x->nb[1], x->nb[2], half * x->nb[0]);
-        ggml_tensor * rot  = ggml_concat(ctx, ggml_neg(ctx, x2), x1, 0);
+        auto          view = [&](size_t offset) {
+            return ggml_view_4d(ctx, x, half, x->ne[1], x->ne[2], x->ne[3], x->nb[1], x->nb[2], x->nb[3], offset);
+        };
+        ggml_tensor * x1  = view(0);
+        ggml_tensor * x2  = view(half * x->nb[0]);
+        ggml_tensor * rot = ggml_concat(ctx, ggml_neg(ctx, x2), x1, 0);
         return ggml_add(ctx, ggml_mul(ctx, x, cos3), ggml_mul(ctx, rot, sin3));
     }
 
@@ -208,6 +211,7 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
     const int d     = hp.enc_d_model;
     const int nh    = hp.enc_n_heads;
     const int hd    = hp.enc_head_dim;
+    const int G     = cfg.n_rows;
 
     eg.graph = ggml_new_graph_custom(ctx, 32768, false);
 
@@ -273,6 +277,11 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
     eg.T_full   = t_full;
     eg.T_valid  = t_valid;
     const int T = t_full;
+    // Every row hears the same audio, so it is subsampled once; masks and RoPE
+    // broadcast over the rows.
+    if (G > 1) {
+        x = ggml_repeat_4d(ctx, x, d, T, G, 1);  // [d, T, G]
+    }
 
     // ---- Masks and RoPE inputs (M CohereAsrV2Encoder.forward) ----
     ggml_tensor * cos3 = nullptr;
@@ -347,13 +356,13 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
                 // One matmul over q || k || v, then strided views per part.
                 ggml_tensor * qkv = ggml_mul_mat(ctx, b.attn_qkv_w, h);  // [3d, T]
                 const size_t  es  = ggml_element_size(qkv);
-                q                 = ggml_view_3d(ctx, qkv, hd, nh, T, hd * es, qkv->nb[1], 0);
-                k                 = ggml_view_3d(ctx, qkv, hd, nh, T, hd * es, qkv->nb[1], d * es);
-                v                 = ggml_view_3d(ctx, qkv, hd, nh, T, hd * es, qkv->nb[1], 2 * d * es);
+                q                 = ggml_view_4d(ctx, qkv, hd, nh, T, G, hd * es, qkv->nb[1], qkv->nb[2], 0);
+                k                 = ggml_view_4d(ctx, qkv, hd, nh, T, G, hd * es, qkv->nb[1], qkv->nb[2], d * es);
+                v                 = ggml_view_4d(ctx, qkv, hd, nh, T, G, hd * es, qkv->nb[1], qkv->nb[2], 2 * d * es);
             } else {
-                q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, b.attn_q_w, h), hd, nh, T);
-                k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, b.attn_k_w, h), hd, nh, T);
-                v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, b.attn_v_w, h), hd, nh, T);
+                q = ggml_reshape_4d(ctx, ggml_mul_mat(ctx, b.attn_q_w, h), hd, nh, T, G);
+                k = ggml_reshape_4d(ctx, ggml_mul_mat(ctx, b.attn_k_w, h), hd, nh, T, G);
+                v = ggml_reshape_4d(ctx, ggml_mul_mat(ctx, b.attn_v_w, h), hd, nh, T, G);
             }
             if (eg.rope_pos != nullptr) {
                 q = ggml_rope_ext(ctx, bd.rms(q, b.attn_q_norm), eg.rope_pos, nullptr, hd, GGML_ROPE_TYPE_NEOX, 0,
@@ -371,7 +380,7 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
                 ggml_tensor * K = ggml_cont(ctx, ggml_permute(ctx, k, 0, 2, 1, 3));   // [hd, T, H]
                 ggml_tensor * V = ggml_cont(ctx, ggml_permute(ctx, v, 0, 2, 1, 3));   // [hd, T, H]
                 o               = ggml_flash_attn_ext(ctx, Q, K, V, attn_mask_fa, kq_scale, 0.0f, 0.0f);
-                o               = ggml_reshape_2d(ctx, o, d, T);                      // already [hd, H, T]
+                o               = ggml_reshape_3d(ctx, o, d, T, G);                   // already [hd, H, T, G]
             } else {
                 ggml_tensor * Q  = ggml_permute(ctx, q, 0, 2, 1, 3);                  // [hd, T, H]
                 ggml_tensor * K  = ggml_permute(ctx, k, 0, 2, 1, 3);                  // [hd, T, H]
@@ -380,7 +389,7 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
                 kq               = ggml_soft_max_ext(ctx, kq, eg.attn_mask, kq_scale, 0.0f);
                 o                = ggml_mul_mat(ctx, Vt, kq);                         // [hd, T_q, H]
                 o                = ggml_cont(ctx, ggml_permute(ctx, o, 0, 2, 1, 3));  // [hd, H, T]
-                o                = ggml_reshape_2d(ctx, o, d, T);
+                o                = ggml_reshape_3d(ctx, o, d, T, G);
             }
             o = bd.linear(o, b.attn_out_w, b.attn_out_b);
             if (det) {
@@ -397,8 +406,8 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
             }
             ggml_tensor * c  = bd.linear(h, b.conv_pw1_w, b.conv_pw1_b);  // [2d, T]
             // GLU over channels: first half * sigmoid(second half).
-            ggml_tensor * ca = ggml_view_2d(ctx, c, d, T, c->nb[1], 0);
-            ggml_tensor * cb = ggml_view_2d(ctx, c, d, T, c->nb[1], static_cast<size_t>(d) * c->nb[0]);
+            ggml_tensor * ca = ggml_view_3d(ctx, c, d, T, G, c->nb[1], c->nb[2], 0);
+            ggml_tensor * cb = ggml_view_3d(ctx, c, d, T, G, c->nb[1], c->nb[2], static_cast<size_t>(d) * c->nb[0]);
             c                = ggml_mul(ctx, ca, ggml_sigmoid(ctx, cb));  // [d, T]
             if (eg.conv_mask != nullptr) {
                 c = ggml_mul(ctx, c, eg.conv_mask);                       // masked_fill of the padding frame
@@ -408,9 +417,9 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
             const int     kp = (hp.enc_conv_kernel - 1) / 2;
             ggml_tensor * ct = ggml_cont(ctx, ggml_transpose(ctx, c));  // [T, d]
             ct               = ggml_pad_ext(ctx, ct, kp, kp, 0, 0, 0, 0, 0, 0);
-            ct               = ggml_reshape_3d(ctx, ct, T + 2 * kp, d, 1);
+            ct               = ggml_reshape_3d(ctx, ct, T + 2 * kp, d, G);
             ggml_tensor * y  = ggml_ssm_conv(ctx, ct, ggml_reshape_2d(ctx, b.conv_dw_w, hp.enc_conv_kernel, d));
-            y                = ggml_reshape_2d(ctx, y, d, T);
+            y                = ggml_reshape_3d(ctx, y, d, T, G);
             if (b.conv_dw_b != nullptr) {
                 y = ggml_add(ctx, y, b.conv_dw_b);
             }
@@ -475,18 +484,18 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
         // frames. Layout [H, frames] (channel-fastest).
         const int     H  = hp.wbh_hidden;
         const int     S  = hp.sub_factor;
-        ggml_tensor * e  = ggml_view_2d(ctx, wbh_src, d, t_valid, wbh_src->nb[1], 0);
+        ggml_tensor * e  = ggml_view_3d(ctx, wbh_src, d, t_valid, G, wbh_src->nb[1], wbh_src->nb[2], 0);
         ggml_tensor * ep = bd.linear(e, w.wbh_enc_proj_w, w.wbh_enc_proj_b);  // [H, T_valid]
         if (bd.keep(DumpLevel::Full)) {
             bd.dump(ep, "wbh.enc_proj");
         }
         // proj[:, :, None] + subframe_embeddings -> flatten(1, 2) -> [:L]
         // (8 * T_valid >= L always, so the pad branch never applies).
-        ggml_tensor * hs = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, ep, H, 1, t_valid), H, S, t_valid, 1);
+        ggml_tensor * hs = ggml_repeat_4d(ctx, ggml_reshape_4d(ctx, ep, H, 1, t_valid, G), H, S, t_valid, G);
         hs               = ggml_add(ctx, hs, w.wbh_subframe);
-        hs               = ggml_reshape_2d(ctx, hs, H, static_cast<int64_t>(S) * t_valid);
+        hs               = ggml_reshape_3d(ctx, hs, H, static_cast<int64_t>(S) * t_valid, G);
         if (static_cast<int64_t>(S) * t_valid > L) {
-            hs = ggml_view_2d(ctx, hs, H, L, hs->nb[1], 0);
+            hs = ggml_view_3d(ctx, hs, H, L, G, hs->nb[1], hs->nb[2], 0);
         }
         // mel_projection: Conv1d(n_mels -> H, k, pad (k-1)/2) over mel[:, :L].
         ggml_tensor * mp = nullptr;
@@ -523,28 +532,27 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
                 // an M1); the same statistics from parallel row sums (f32,
                 // like the kernel). Biased variance, eps inside the sqrt.
                 const float   inv_n = 1.0f / (static_cast<float>(H) * static_cast<float>(L));
-                ggml_tensor * mean  = ggml_sum_rows(ctx, ggml_reshape_2d(ctx, ggml_sum_rows(ctx, hx), L, 1));  // [1, 1]
-                mean                = ggml_scale(ctx, mean, inv_n);
-                ggml_tensor * dx    = ggml_sub(ctx, hx, mean);
+                ggml_tensor * mean =
+                    ggml_sum_rows(ctx, ggml_reshape_3d(ctx, ggml_sum_rows(ctx, hx), L, 1, G));  // [1, 1, G]
+                mean             = ggml_scale(ctx, mean, inv_n);
+                ggml_tensor * dx = ggml_sub(ctx, hx, mean);
                 ggml_tensor * var =
-                    ggml_sum_rows(ctx, ggml_reshape_2d(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, dx)), L, 1));
+                    ggml_sum_rows(ctx, ggml_reshape_3d(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, dx)), L, 1, G));
                 var = ggml_scale_bias(ctx, var, inv_n, hp.wbh_gn_eps);
                 n   = ggml_div(ctx, dx, ggml_sqrt(ctx, var));
             } else {
-                n = ggml_reshape_3d(ctx, hx, H, L, 1);
-                n = ggml_group_norm(ctx, n, 1, hp.wbh_gn_eps);
-                n = ggml_reshape_2d(ctx, n, H, L);
+                n = ggml_group_norm(ctx, hx, G, hp.wbh_gn_eps);  // one group per row
             }
             n               = ggml_add(ctx, ggml_mul(ctx, n, bb.norm_w), bb.norm_b);
             // Dilated Conv1d(H -> H, k, dilation, pad dilation * (k // 2)).
             ggml_tensor * c = nullptr;
             if (cfg.metal) {
-                c = conv1d_taps(ctx, bb.conv_w, n, dil * (hp.wbh_kernel / 2), dil);      // [H, L]
+                c = conv1d_taps(ctx, bb.conv_w, n, dil * (hp.wbh_kernel / 2), dil);  // [H, L]
             } else {
-                ggml_tensor * nt = ggml_cont(ctx, ggml_transpose(ctx, n));               // [L, H]
-                c = conf::conv_1d_f32(ctx, bb.conv_w, ggml_reshape_3d(ctx, nt, L, H, 1), 1, dil * (hp.wbh_kernel / 2),
-                                      dil);                                              // [L, H, 1]
-                c = ggml_cont(ctx, ggml_transpose(ctx, ggml_reshape_2d(ctx, c, L, H)));  // [H, L]
+                ggml_tensor * nt = ggml_cont(ctx, ggml_transpose(ctx, n));           // [L, H]
+                c                = conf::conv_1d_f32(ctx, bb.conv_w, nt, 1, dil * (hp.wbh_kernel / 2),
+                                                     dil);                           // [L, H, 1]
+                c                = ggml_cont(ctx, ggml_transpose(ctx, c));           // [H, L, G]
             }
             c  = ggml_add(ctx, c, bb.conv_b);
             c  = ggml_gelu_erf(ctx, c);
