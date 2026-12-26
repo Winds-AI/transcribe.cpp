@@ -13,7 +13,7 @@ import ctypes as _c
 # Stable digest of the ABI surface below (structs, enums, macros, layout,
 # prototypes). A native provider package echoes this back so the API
 # package can reject an ABI-mismatched provider before dlopen.
-PUBLIC_HEADER_HASH = "f12299b4229c7d88"
+PUBLIC_HEADER_HASH = "06562a265512878b"
 
 # === enum constants ===
 TRANSCRIBE_OK = 0
@@ -162,6 +162,9 @@ TRANSCRIBE_BACKEND_MASK_METAL = 2
 TRANSCRIBE_BACKEND_MASK_OTHER = 2147483648
 TRANSCRIBE_BACKEND_MASK_ROCM = 16
 TRANSCRIBE_BACKEND_MASK_VULKAN = 4
+TRANSCRIBE_COHERE_V2_TS_EMBED_DIM = 768
+TRANSCRIBE_COHERE_V2_TS_MAX_ROWS = 8
+TRANSCRIBE_COHERE_V2_TS_MAX_SAMPLES = 480000
 TRANSCRIBE_EXT_KIND_MOONSHINE_STREAMING_STREAM = 1414746957
 TRANSCRIBE_EXT_KIND_NEMOTRON3_DIAR_DIARIZE = 1145320270
 TRANSCRIBE_EXT_KIND_PARAKEET_BUFFERED_STREAM = 1396853584
@@ -203,6 +206,14 @@ class transcribe_word(_c.Structure):
 class transcribe_token(_c.Structure):
     pass
 class transcribe_speaker_segment(_c.Structure):
+    pass
+class transcribe_cohere_v2_ts_attach_params(_c.Structure):
+    pass
+class transcribe_cohere_v2_ts_info(_c.Structure):
+    pass
+class transcribe_cohere_v2_ts_params(_c.Structure):
+    pass
+class transcribe_cohere_v2_ts_row(_c.Structure):
     pass
 class transcribe_diarize_info(_c.Structure):
     pass
@@ -275,6 +286,10 @@ transcribe_segment._fields_ = [("struct_size", _c.c_uint64), ("t0_ms", _c.c_int6
 transcribe_word._fields_ = [("struct_size", _c.c_uint64), ("t0_ms", _c.c_int64), ("t1_ms", _c.c_int64), ("seg_index", _c.c_int), ("first_token", _c.c_int), ("n_tokens", _c.c_int), ("text", _c.c_char_p), ("align_p", _c.c_float)]
 transcribe_token._fields_ = [("struct_size", _c.c_uint64), ("id", _c.c_int), ("p", _c.c_float), ("t0_ms", _c.c_int64), ("t1_ms", _c.c_int64), ("seg_index", _c.c_int), ("word_index", _c.c_int), ("text", _c.c_char_p), ("entropy", _c.c_float), ("margin", _c.c_float)]
 transcribe_speaker_segment._fields_ = [("struct_size", _c.c_uint64), ("t0_ms", _c.c_int64), ("t1_ms", _c.c_int64), ("speaker_id", _c.c_int32), ("p", _c.c_float)]
+transcribe_cohere_v2_ts_attach_params._fields_ = [("struct_size", _c.c_uint64), ("base_sha256", _c.c_char_p)]
+transcribe_cohere_v2_ts_info._fields_ = [("struct_size", _c.c_uint64), ("attached", _c.c_bool), ("step", _c.c_uint32), ("variant", _c.c_char_p), ("profile", _c.c_char_p), ("weights_source", _c.c_char_p)]
+transcribe_cohere_v2_ts_params._fields_ = [("struct_size", _c.c_uint64), ("pcm", _c.POINTER(_c.c_float)), ("n_samples", _c.c_int32), ("n_rows", _c.c_int32), ("start_sample", _c.c_int64), ("row_ids", _c.POINTER(_c.c_int32)), ("activity", _c.POINTER(_c.c_float)), ("n_activity_frames", _c.c_int32), ("activity_frame_ms", _c.c_int32), ("query", _c.POINTER(_c.c_float)), ("language", _c.c_char_p), ("timestamps", _c.c_int)]
+transcribe_cohere_v2_ts_row._fields_ = [("struct_size", _c.c_uint64), ("row_id", _c.c_int32), ("status", _c.c_int32), ("presence_prob", _c.c_float), ("null_logit_margin", _c.c_float), ("eos_hit", _c.c_bool), ("cap_hit", _c.c_bool), ("null_logit_margin_min", _c.c_float)]
 transcribe_diarize_info._fields_ = [("struct_size", _c.c_uint64), ("sample_rate", _c.c_int32), ("max_speakers", _c.c_int32), ("supports_streaming", _c.c_bool)]
 transcribe_diarize_session_params._fields_ = [("struct_size", _c.c_uint64), ("n_threads", _c.c_int32)]
 transcribe_diarize_params._fields_ = [("struct_size", _c.c_uint64), ("family", _c.POINTER(transcribe_ext))]
@@ -360,6 +375,10 @@ STRUCT_LAYOUT = {
     'transcribe_word': {'size': 56, 'align': 8, 'offsets': {'struct_size': 0, 't0_ms': 8, 't1_ms': 16, 'seg_index': 24, 'first_token': 28, 'n_tokens': 32, 'text': 40, 'align_p': 48}},
     'transcribe_token': {'size': 56, 'align': 8, 'offsets': {'struct_size': 0, 'id': 8, 'p': 12, 't0_ms': 16, 't1_ms': 24, 'seg_index': 32, 'word_index': 36, 'text': 40, 'entropy': 48, 'margin': 52}},
     'transcribe_speaker_segment': {'size': 32, 'align': 8, 'offsets': {'struct_size': 0, 't0_ms': 8, 't1_ms': 16, 'speaker_id': 24, 'p': 28}},
+    'transcribe_cohere_v2_ts_attach_params': {'size': 16, 'align': 8, 'offsets': {'struct_size': 0, 'base_sha256': 8}},
+    'transcribe_cohere_v2_ts_info': {'size': 40, 'align': 8, 'offsets': {'struct_size': 0, 'attached': 8, 'step': 12, 'variant': 16, 'profile': 24, 'weights_source': 32}},
+    'transcribe_cohere_v2_ts_params': {'size': 80, 'align': 8, 'offsets': {'struct_size': 0, 'pcm': 8, 'n_samples': 16, 'n_rows': 20, 'start_sample': 24, 'row_ids': 32, 'activity': 40, 'n_activity_frames': 48, 'activity_frame_ms': 52, 'query': 56, 'language': 64, 'timestamps': 72}},
+    'transcribe_cohere_v2_ts_row': {'size': 32, 'align': 8, 'offsets': {'struct_size': 0, 'row_id': 8, 'status': 12, 'presence_prob': 16, 'null_logit_margin': 20, 'eos_hit': 24, 'cap_hit': 25, 'null_logit_margin_min': 28}},
     'transcribe_diarize_info': {'size': 24, 'align': 8, 'offsets': {'struct_size': 0, 'sample_rate': 8, 'max_speakers': 12, 'supports_streaming': 16}},
     'transcribe_diarize_session_params': {'size': 16, 'align': 8, 'offsets': {'struct_size': 0, 'n_threads': 8}},
     'transcribe_diarize_params': {'size': 16, 'align': 8, 'offsets': {'struct_size': 0, 'family': 8}},
@@ -440,6 +459,28 @@ def configure(lib):
     lib.transcribe_capabilities_init.argtypes = [_c.POINTER(transcribe_capabilities)]
     lib.transcribe_close.restype = None
     lib.transcribe_close.argtypes = [_c.c_void_p]
+    lib.transcribe_cohere_v2_ts_attach.restype = _c.c_int
+    lib.transcribe_cohere_v2_ts_attach.argtypes = [_c.c_void_p, _c.c_char_p, _c.POINTER(transcribe_cohere_v2_ts_attach_params)]
+    lib.transcribe_cohere_v2_ts_attach_params_init.restype = None
+    lib.transcribe_cohere_v2_ts_attach_params_init.argtypes = [_c.POINTER(transcribe_cohere_v2_ts_attach_params)]
+    lib.transcribe_cohere_v2_ts_detach.restype = _c.c_int
+    lib.transcribe_cohere_v2_ts_detach.argtypes = [_c.c_void_p]
+    lib.transcribe_cohere_v2_ts_get_info.restype = _c.c_int
+    lib.transcribe_cohere_v2_ts_get_info.argtypes = [_c.c_void_p, _c.POINTER(transcribe_cohere_v2_ts_info)]
+    lib.transcribe_cohere_v2_ts_get_row.restype = _c.c_int
+    lib.transcribe_cohere_v2_ts_get_row.argtypes = [_c.c_void_p, _c.c_int, _c.POINTER(transcribe_cohere_v2_ts_row)]
+    lib.transcribe_cohere_v2_ts_info_init.restype = None
+    lib.transcribe_cohere_v2_ts_info_init.argtypes = [_c.POINTER(transcribe_cohere_v2_ts_info)]
+    lib.transcribe_cohere_v2_ts_n_frames.restype = _c.c_int
+    lib.transcribe_cohere_v2_ts_n_frames.argtypes = [_c.c_int]
+    lib.transcribe_cohere_v2_ts_params_init.restype = None
+    lib.transcribe_cohere_v2_ts_params_init.argtypes = [_c.POINTER(transcribe_cohere_v2_ts_params)]
+    lib.transcribe_cohere_v2_ts_row_init.restype = None
+    lib.transcribe_cohere_v2_ts_row_init.argtypes = [_c.POINTER(transcribe_cohere_v2_ts_row)]
+    lib.transcribe_cohere_v2_ts_run.restype = _c.c_int
+    lib.transcribe_cohere_v2_ts_run.argtypes = [_c.c_void_p, _c.POINTER(transcribe_cohere_v2_ts_params)]
+    lib.transcribe_cohere_v2_ts_solo_embedding.restype = _c.c_int
+    lib.transcribe_cohere_v2_ts_solo_embedding.argtypes = [_c.c_void_p, _c.POINTER(_c.c_float), _c.c_int, _c.POINTER(_c.c_float)]
     lib.transcribe_detected_language.restype = _c.c_char_p
     lib.transcribe_detected_language.argtypes = [_c.c_void_p]
     lib.transcribe_device_count.restype = _c.c_int

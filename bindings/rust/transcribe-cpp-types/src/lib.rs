@@ -28,6 +28,7 @@ mod model;
 mod result;
 mod session;
 mod streaming;
+mod target_speaker;
 mod turn;
 mod types;
 mod vad;
@@ -48,6 +49,9 @@ pub use model::{Capabilities, SessionLimits, SessionOptions};
 pub use result::{Segment, SpeakerSegment, Timings, Token, Transcript, Word};
 pub use session::RunOptions;
 pub use streaming::{StreamOptions, StreamText, StreamUpdate};
+pub use target_speaker::{
+    TargetSpeaker, TargetSpeakerInfo, TargetSpeakerOptions, TargetSpeakerResult,
+};
 pub use turn::{TurnInfo, TurnOptions, TurnResult, TurnSessionOptions};
 pub use types::{
     AllowedLanguages, Backend, CommitPolicy, Diarize, ExtSlot, Feature, Itn, KvType, Pnc, Role,

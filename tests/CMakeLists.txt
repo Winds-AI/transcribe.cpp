@@ -169,6 +169,26 @@ add_test(NAME transcribe_binary_file_unit
     COMMAND transcribe_binary_file_unit)
 
 # -----------------------------------------------------------------------------
+# Cohere V2 target-speaker sidecar contract unit test
+# -----------------------------------------------------------------------------
+#
+# Writes sidecar files byte by byte in memory: the nine accepted layouts, and
+# one malformed file per rule the reader enforces. Needs no model.
+
+add_executable(transcribe_cohere_v2_ts_sidecar_unit
+    cohere_v2_ts_sidecar_unit.cpp)
+
+target_link_libraries(transcribe_cohere_v2_ts_sidecar_unit PRIVATE transcribe ggml)
+
+target_include_directories(transcribe_cohere_v2_ts_sidecar_unit PRIVATE
+    ${CMAKE_SOURCE_DIR}/src)
+
+transcribe_apply_warnings(transcribe_cohere_v2_ts_sidecar_unit)
+
+add_test(NAME transcribe_cohere_v2_ts_sidecar_unit
+    COMMAND transcribe_cohere_v2_ts_sidecar_unit)
+
+# -----------------------------------------------------------------------------
 # Backend init_backends() runtime behavior
 # -----------------------------------------------------------------------------
 #
@@ -1534,6 +1554,23 @@ if(TRANSCRIBE_BUILD_REAL_MODEL_TESTS)
 
     add_test(NAME transcribe_cohere_e2e_smoke COMMAND transcribe_cohere_e2e_smoke)
     set_tests_properties(transcribe_cohere_e2e_smoke PROPERTIES
+        SKIP_RETURN_CODE 77)
+
+    # Target-speaker sidecar through the public ABI. Needs
+    # TRANSCRIBE_COHERE_V2_GGUF and TRANSCRIBE_COHERE_V2_TS_GGUF.
+    add_executable(transcribe_cohere_v2_ts_e2e
+        cohere_v2_ts_e2e.cpp)
+
+    target_link_libraries(transcribe_cohere_v2_ts_e2e
+        PRIVATE transcribe transcribe-common-example)
+
+    target_compile_definitions(transcribe_cohere_v2_ts_e2e PRIVATE
+        "TRANSCRIBE_TEST_SAMPLES_DIR=\"${CMAKE_SOURCE_DIR}/samples\"")
+
+    transcribe_apply_warnings(transcribe_cohere_v2_ts_e2e)
+
+    add_test(NAME transcribe_cohere_v2_ts_e2e COMMAND transcribe_cohere_v2_ts_e2e)
+    set_tests_properties(transcribe_cohere_v2_ts_e2e PROPERTIES
         SKIP_RETURN_CODE 77)
 endif()
 

@@ -33,7 +33,13 @@ struct CrossKvGraph {
     ggml_tensor * enc_in = nullptr;  // [D, T]
 };
 
-CrossKvGraph build_cross_kv_graph(ggml_context * ctx, const Weights & w, const HParams & hp, KvCache & cache);
+// `ts`: the sidecar whose null key and value fill the last slot of a cache
+// with null_slot (null otherwise).
+CrossKvGraph build_cross_kv_graph(ggml_context *    ctx,
+                                  const Weights &   w,
+                                  const HParams &   hp,
+                                  KvCache &         cache,
+                                  const TsAdapter * ts = nullptr);
 
 struct DecStream {
     KvCache * cache  = nullptr;
@@ -76,6 +82,9 @@ struct DecodeOptions {
     // stream's KvCache to be initialized with flash_layout == true
     // (non-transposed V [hd, n_ctx/T, H, L]).
     bool use_flash     = false;
+    // Streams with KvCache::null_slot: keep the cross-attention scores the
+    // softmax sees (DecodeGraph::cross_scores).
+    bool cross_scores  = false;
 };
 
 struct DecodeGraph {
@@ -92,6 +101,9 @@ struct DecodeGraph {
     // the self-attention mask [n_ctx, 1].
     ggml_tensor *              rope_pos = nullptr;
     std::vector<ggml_tensor *> k_idx, v_idx, kv_mask;
+
+    // [S, n_tok, H] per layer and stream, layer-major (opt.cross_scores).
+    std::vector<ggml_tensor *> cross_scores;
 
     std::vector<std::pair<std::string, ggml_tensor *>> dumps;
 };

@@ -16,7 +16,8 @@ use std::sync::Arc;
 use transcribe_cpp_sys as sys;
 use transcribe_cpp_types::{
     RunOptions, Segment, SessionLimits, SessionOptions, SpeakerSegment, StreamOptions, StreamState,
-    StreamText, StreamUpdate, TimestampKind, Timings, Token, Transcript, Word,
+    StreamText, StreamUpdate, TargetSpeaker, TargetSpeakerOptions, TargetSpeakerResult,
+    TimestampKind, Timings, Token, Transcript, Word,
 };
 
 use crate::cancel::{abort_trampoline, CancelToken};
@@ -26,6 +27,15 @@ use crate::model::{Model, ModelInner};
 use crate::result::{owned_opt_str, owned_str};
 use crate::streaming::build_stream_params;
 use crate::types::{FromRaw, ToRaw};
+
+const TS_EMBED_DIM: usize = sys::TRANSCRIBE_COHERE_V2_TS_EMBED_DIM as usize;
+
+/// 80 ms activity frames [`Session::run_target_speakers`] expects for this
+/// much 16 kHz audio.
+pub fn target_speaker_frames(n_samples: usize) -> usize {
+    let n = i32::try_from(n_samples).unwrap_or(i32::MAX);
+    unsafe { sys::transcribe_cohere_v2_ts_n_frames(n) }.max(0) as usize
+}
 
 /// A transcription session.
 pub struct Session {
@@ -208,6 +218,98 @@ impl Session {
             sys::transcribe_parakeet_set_speaker_activity(self.ptr, activity.as_ptr(), rows, frames)
         };
         check(status, "speaker activity")
+    }
+
+    /// Enrollment vector of a clip in which only one speaker talks, for
+    /// [`TargetSpeaker::query`]. Needs an attached sidecar
+    /// ([`Model::attach_target_speaker`]) and at least 0.25 s; only the first
+    /// 8 s count.
+    pub fn target_speaker_embedding(&mut self, pcm: &[f32]) -> Result<Vec<f32>> {
+        let n = clamp_len(pcm.len())?;
+        let mut out = vec![0f32; TS_EMBED_DIM];
+        let status = self.model.with_compute(
+            Some("a stream is active on this model; finish or drop it before enrolling"),
+            |_| unsafe {
+                sys::transcribe_cohere_v2_ts_solo_embedding(
+                    self.ptr,
+                    pcm.as_ptr(),
+                    n,
+                    out.as_mut_ptr(),
+                )
+            },
+        )?;
+        check(status, "target-speaker embedding")?;
+        Ok(out)
+    }
+
+    /// Transcribe one recording (320 to 480,000 samples, English) once per
+    /// speaker, 1 to 8 of them, with the sidecar attached to the model
+    /// ([`Model::attach_target_speaker`]). Results come in the order of
+    /// `speakers`. All or nothing: an error or a cancellation gives no
+    /// results, while a transcript that hit the length limit is returned with
+    /// [`TargetSpeakerResult::cap_hit`] set.
+    pub fn run_target_speakers(
+        &mut self,
+        pcm: &[f32],
+        speakers: &[TargetSpeaker],
+        options: &TargetSpeakerOptions,
+    ) -> Result<Vec<TargetSpeakerResult>> {
+        let invalid = |message: &str| Err(Error::InvalidArgument(message.into()));
+        // The C side trusts these lengths.
+        let frames = speakers.first().map_or(0, |s| s.activity.len());
+        if speakers.iter().any(|s| s.activity.len() != frames) {
+            return invalid("every speaker's activity must have the same length");
+        }
+        let query_len = |s: &TargetSpeaker| s.query.as_ref().map_or(TS_EMBED_DIM, Vec::len);
+        if speakers.iter().any(|s| query_len(s) != TS_EMBED_DIM) {
+            return invalid("a target-speaker query has 768 values");
+        }
+        let ids: Vec<i32> = speakers.iter().map(|s| s.id).collect();
+        let mut activity = Vec::with_capacity(speakers.len() * frames);
+        let mut query = Vec::with_capacity(speakers.len() * TS_EMBED_DIM);
+        for s in speakers {
+            activity.extend_from_slice(&s.activity);
+            match &s.query {
+                Some(q) => query.extend_from_slice(q),
+                None => query.resize(query.len() + TS_EMBED_DIM, 0.0),
+            }
+        }
+
+        let mut params: sys::transcribe_cohere_v2_ts_params = unsafe { std::mem::zeroed() };
+        unsafe { sys::transcribe_cohere_v2_ts_params_init(&mut params) };
+        params.pcm = pcm.as_ptr();
+        params.n_samples = clamp_len(pcm.len())?;
+        params.n_rows = clamp_len(speakers.len())?;
+        params.start_sample = options.start_sample;
+        params.row_ids = ids.as_ptr();
+        params.activity = activity.as_ptr();
+        params.n_activity_frames = clamp_len(frames)?;
+        params.activity_frame_ms = options.activity_frame_ms;
+        params.query = query.as_ptr();
+        params.timestamps = options.timestamps.to_raw();
+
+        let status = self.model.with_compute(
+            Some(
+                "a stream is active on this model; finish or drop it before run_target_speakers()",
+            ),
+            |_| unsafe { sys::transcribe_cohere_v2_ts_run(self.ptr, &params) },
+        )?;
+        check(status, "run_target_speakers")?;
+        (0..params.n_rows)
+            .map(|i| {
+                let mut row: sys::transcribe_cohere_v2_ts_row = unsafe { std::mem::zeroed() };
+                unsafe { sys::transcribe_cohere_v2_ts_row_init(&mut row) };
+                let status = unsafe { sys::transcribe_cohere_v2_ts_get_row(self.ptr, i, &mut row) };
+                check(status, "target-speaker row")?;
+                let mut out = TargetSpeakerResult::new(row.row_id, self.materialize_batch(i));
+                out.presence_prob = row.presence_prob;
+                out.null_logit_margin = row.null_logit_margin;
+                out.null_logit_margin_min = row.null_logit_margin_min;
+                out.eos_hit = row.eos_hit;
+                out.cap_hit = row.cap_hit;
+                Ok(out)
+            })
+            .collect()
     }
 
     /// The effective per-session limits.

@@ -11,7 +11,7 @@
 // Stable digest of the ABI surface (structs, enums, macros, layout,
 // prototypes), computed by the Python oracle and pinned here so a header
 // ABI change turns this binding's drift check red for conscious review.
-export const PUBLIC_HEADER_HASH = "f12299b4229c7d88";
+export const PUBLIC_HEADER_HASH = "06562a265512878b";
 
 // === enum constants ===
 export const TRANSCRIBE_OK = 0;
@@ -160,6 +160,9 @@ export const TRANSCRIBE_BACKEND_MASK_METAL = 2;
 export const TRANSCRIBE_BACKEND_MASK_OTHER = 2147483648;
 export const TRANSCRIBE_BACKEND_MASK_ROCM = 16;
 export const TRANSCRIBE_BACKEND_MASK_VULKAN = 4;
+export const TRANSCRIBE_COHERE_V2_TS_EMBED_DIM = 768;
+export const TRANSCRIBE_COHERE_V2_TS_MAX_ROWS = 8;
+export const TRANSCRIBE_COHERE_V2_TS_MAX_SAMPLES = 480000;
 export const TRANSCRIBE_EXT_KIND_MOONSHINE_STREAMING_STREAM = 1414746957;
 export const TRANSCRIBE_EXT_KIND_NEMOTRON3_DIAR_DIARIZE = 1145320270;
 export const TRANSCRIBE_EXT_KIND_PARAKEET_BUFFERED_STREAM = 1396853584;
@@ -187,6 +190,10 @@ export const STRUCT_LAYOUT: Record<string, StructLayout> = {
   'transcribe_word': { size: 56, align: 8, offsets: {'struct_size': 0, 't0_ms': 8, 't1_ms': 16, 'seg_index': 24, 'first_token': 28, 'n_tokens': 32, 'text': 40, 'align_p': 48} },
   'transcribe_token': { size: 56, align: 8, offsets: {'struct_size': 0, 'id': 8, 'p': 12, 't0_ms': 16, 't1_ms': 24, 'seg_index': 32, 'word_index': 36, 'text': 40, 'entropy': 48, 'margin': 52} },
   'transcribe_speaker_segment': { size: 32, align: 8, offsets: {'struct_size': 0, 't0_ms': 8, 't1_ms': 16, 'speaker_id': 24, 'p': 28} },
+  'transcribe_cohere_v2_ts_attach_params': { size: 16, align: 8, offsets: {'struct_size': 0, 'base_sha256': 8} },
+  'transcribe_cohere_v2_ts_info': { size: 40, align: 8, offsets: {'struct_size': 0, 'attached': 8, 'step': 12, 'variant': 16, 'profile': 24, 'weights_source': 32} },
+  'transcribe_cohere_v2_ts_params': { size: 80, align: 8, offsets: {'struct_size': 0, 'pcm': 8, 'n_samples': 16, 'n_rows': 20, 'start_sample': 24, 'row_ids': 32, 'activity': 40, 'n_activity_frames': 48, 'activity_frame_ms': 52, 'query': 56, 'language': 64, 'timestamps': 72} },
+  'transcribe_cohere_v2_ts_row': { size: 32, align: 8, offsets: {'struct_size': 0, 'row_id': 8, 'status': 12, 'presence_prob': 16, 'null_logit_margin': 20, 'eos_hit': 24, 'cap_hit': 25, 'null_logit_margin_min': 28} },
   'transcribe_diarize_info': { size: 24, align: 8, offsets: {'struct_size': 0, 'sample_rate': 8, 'max_speakers': 12, 'supports_streaming': 16} },
   'transcribe_diarize_session_params': { size: 16, align: 8, offsets: {'struct_size': 0, 'n_threads': 8} },
   'transcribe_diarize_params': { size: 16, align: 8, offsets: {'struct_size': 0, 'family': 8} },
@@ -272,6 +279,10 @@ export function defineTypes(koffi: any): Record<string, any> {
   T['transcribe_word'] = koffi.struct({ struct_size: 'uint64_t', t0_ms: 'int64_t', t1_ms: 'int64_t', seg_index: 'int', first_token: 'int', n_tokens: 'int', text: 'char *', align_p: 'float' });
   T['transcribe_token'] = koffi.struct({ struct_size: 'uint64_t', id: 'int', p: 'float', t0_ms: 'int64_t', t1_ms: 'int64_t', seg_index: 'int', word_index: 'int', text: 'char *', entropy: 'float', margin: 'float' });
   T['transcribe_speaker_segment'] = koffi.struct({ struct_size: 'uint64_t', t0_ms: 'int64_t', t1_ms: 'int64_t', speaker_id: 'int32_t', p: 'float' });
+  T['transcribe_cohere_v2_ts_attach_params'] = koffi.struct({ struct_size: 'uint64_t', base_sha256: 'char *' });
+  T['transcribe_cohere_v2_ts_info'] = koffi.struct({ struct_size: 'uint64_t', attached: 'bool', step: 'uint32_t', variant: 'char *', profile: 'char *', weights_source: 'char *' });
+  T['transcribe_cohere_v2_ts_params'] = koffi.struct({ struct_size: 'uint64_t', pcm: 'void *', n_samples: 'int32_t', n_rows: 'int32_t', start_sample: 'int64_t', row_ids: 'void *', activity: 'void *', n_activity_frames: 'int32_t', activity_frame_ms: 'int32_t', query: 'void *', language: 'char *', timestamps: 'int' });
+  T['transcribe_cohere_v2_ts_row'] = koffi.struct({ struct_size: 'uint64_t', row_id: 'int32_t', status: 'int32_t', presence_prob: 'float', null_logit_margin: 'float', eos_hit: 'bool', cap_hit: 'bool', null_logit_margin_min: 'float' });
   T['transcribe_diarize_info'] = koffi.struct({ struct_size: 'uint64_t', sample_rate: 'int32_t', max_speakers: 'int32_t', supports_streaming: 'bool' });
   T['transcribe_diarize_session_params'] = koffi.struct({ struct_size: 'uint64_t', n_threads: 'int32_t' });
   T['transcribe_diarize_params'] = koffi.struct({ struct_size: 'uint64_t', family: 'void *' });
@@ -328,6 +339,17 @@ export const FUNCTION_SIGNATURES: Record<string, FnSig> = {
   'transcribe_batch_status': { ret: 'transcribe_status', args: ['const struct transcribe_session *', 'int'] },
   'transcribe_capabilities_init': { ret: 'void', args: ['struct transcribe_capabilities *'] },
   'transcribe_close': { ret: 'void', args: ['struct transcribe_session *'] },
+  'transcribe_cohere_v2_ts_attach': { ret: 'transcribe_status', args: ['struct transcribe_model *', 'const char *', 'const struct transcribe_cohere_v2_ts_attach_params *'] },
+  'transcribe_cohere_v2_ts_attach_params_init': { ret: 'void', args: ['struct transcribe_cohere_v2_ts_attach_params *'] },
+  'transcribe_cohere_v2_ts_detach': { ret: 'transcribe_status', args: ['struct transcribe_model *'] },
+  'transcribe_cohere_v2_ts_get_info': { ret: 'transcribe_status', args: ['const struct transcribe_model *', 'struct transcribe_cohere_v2_ts_info *'] },
+  'transcribe_cohere_v2_ts_get_row': { ret: 'transcribe_status', args: ['const struct transcribe_session *', 'int', 'struct transcribe_cohere_v2_ts_row *'] },
+  'transcribe_cohere_v2_ts_info_init': { ret: 'void', args: ['struct transcribe_cohere_v2_ts_info *'] },
+  'transcribe_cohere_v2_ts_n_frames': { ret: 'int', args: ['int'] },
+  'transcribe_cohere_v2_ts_params_init': { ret: 'void', args: ['struct transcribe_cohere_v2_ts_params *'] },
+  'transcribe_cohere_v2_ts_row_init': { ret: 'void', args: ['struct transcribe_cohere_v2_ts_row *'] },
+  'transcribe_cohere_v2_ts_run': { ret: 'transcribe_status', args: ['struct transcribe_session *', 'const struct transcribe_cohere_v2_ts_params *'] },
+  'transcribe_cohere_v2_ts_solo_embedding': { ret: 'transcribe_status', args: ['struct transcribe_session *', 'const float *', 'int', 'float *'] },
   'transcribe_detected_language': { ret: 'const char *', args: ['const struct transcribe_session *'] },
   'transcribe_device_count': { ret: 'int', args: [] },
   'transcribe_device_get': { ret: 'transcribe_device_t', args: ['int'] },

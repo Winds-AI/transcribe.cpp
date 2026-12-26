@@ -10,7 +10,8 @@ use transcribe_cpp::{
     MoonshineStreamingOptions, Nemotron3DiarDiarizeOptions, Nemotron3DiarPreset,
     ParakeetBufferedStreamOptions, ParakeetStreamOptions, Pnc, Role, Roles, RunExtension,
     RunOptions, Segment, SessionLimits, SessionOptions, SortformerDiarizeOptions, SortformerPreset,
-    SpeakerSegment, StreamExtension, StreamOptions, StreamState, StreamText, StreamUpdate, Task,
+    SpeakerSegment, StreamExtension, StreamOptions, StreamState, StreamText, StreamUpdate,
+    TargetSpeaker, TargetSpeakerInfo, TargetSpeakerOptions, TargetSpeakerResult, Task,
     TimestampKind, Timings, Token, Transcript, TranscriptStyle, TurnInfo, TurnOptions, TurnResult,
     TurnSessionOptions, VadInfo, VadOptions, VadResult, VadSegment, VadSessionOptions,
     VoxtralRealtimeStreamOptions, WhisperRunOptions, Word,
@@ -45,6 +46,8 @@ fn plain_data_types_are_serializable() {
     assert_serde::<VadOptions>();
     assert_serde::<TurnSessionOptions>();
     assert_serde::<TurnOptions>();
+    assert_serde::<TargetSpeaker>();
+    assert_serde::<TargetSpeakerOptions>();
     // Results.
     assert_serde::<DiarizeInfo>();
     assert_serde::<DiarizeProbs>();
@@ -52,6 +55,8 @@ fn plain_data_types_are_serializable() {
     assert_serde::<LangIdInfo>();
     assert_serde::<VadInfo>();
     assert_serde::<TurnInfo>();
+    assert_serde::<TargetSpeakerInfo>();
+    assert_serde::<TargetSpeakerResult>();
     assert_serde::<Transcript>();
     assert_serde::<Segment>();
     assert_serde::<SpeakerSegment>();

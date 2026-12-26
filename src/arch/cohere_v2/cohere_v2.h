@@ -29,7 +29,9 @@
 #include "transcribe-session.h"
 #include "weights.h"
 
+#include <cmath>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -48,6 +50,11 @@ enum class DumpLevel { None = 0, Decoder = 1, Light = 2, Full = 3 };
 // cross V [T, hd, n_heads, n_layers]. When flash_layout is true
 // (ggml_flash_attn_ext), V matches K: self V [hd, n_ctx, n_kv_heads, n_layers]
 // and cross V [hd, T, n_heads, n_layers] (T = the valid encoder frames).
+//
+// null_slot (target-speaker runs): the cross tensors hold S = T + 1 slots, the
+// last one the sidecar's learned key and value, and cross_bias [S, 1, n_heads,
+// n_layers] is added to the attention scores: zero for the T real slots, the
+// run's null bias for the last.
 struct KvCache {
     ggml_context *        ctx          = nullptr;
     ggml_backend_buffer_t buffer       = nullptr;
@@ -55,12 +62,22 @@ struct KvCache {
     ggml_tensor *         self_v       = nullptr;
     ggml_tensor *         cross_k      = nullptr;
     ggml_tensor *         cross_v      = nullptr;
+    ggml_tensor *         cross_bias   = nullptr;  // null_slot only
     ggml_type             type         = GGML_TYPE_F32;
     bool                  flash_layout = false;
+    bool                  null_slot    = false;
     int                   n_ctx        = 0;
     int                   T            = 0;
 
-    bool init(ggml_backend_t backend, const HParams & hp, int n_ctx, int T, ggml_type type, bool flash_layout = false);
+    int cross_slots() const { return T + (null_slot ? 1 : 0); }
+
+    bool init(ggml_backend_t  backend,
+              const HParams & hp,
+              int             n_ctx,
+              int             T,
+              ggml_type       type,
+              bool            flash_layout = false,
+              bool            null_slot    = false);
     void free();
 
     KvCache() = default;
@@ -70,6 +87,8 @@ struct KvCache {
     KvCache(const KvCache &)             = delete;
     KvCache & operator=(const KvCache &) = delete;
 };
+
+struct TsAdapter;  // ts_adapter.h
 
 struct CohereV2Model final : public transcribe_model {
     HParams        hparams;
@@ -97,6 +116,14 @@ struct CohereV2Model final : public transcribe_model {
 
     std::optional<transcribe::MelFrontend> mel;
 
+    // Target-speaker sidecar (transcribe/cohere_v2.h), null when none is
+    // attached. Only the transcribe_cohere_v2_ts_* calls look at it; a run
+    // takes its own reference, so attach and detach swap the pointer only.
+    std::shared_ptr<const TsAdapter> ts_adapter;
+    std::string                      path;         // of the model file, for the base check
+    std::string                      file_sha256;  // hashed on the first attach that needs it
+    mutable std::mutex               ts_mutex;     // guards ts_adapter and file_sha256
+
     CohereV2Model() = default;
     ~CohereV2Model() override;
 };
@@ -105,6 +132,18 @@ struct CohereV2Session final : public transcribe_session {
     std::vector<float>                    mel_buf;
     // Decoder caches, reused across runs / chunks (index = batch stream).
     std::vector<std::unique_ptr<KvCache>> caches;
+
+    // Row scores of the last transcribe_cohere_v2_ts_run, by batch index.
+    struct TsRow {
+        int32_t id                    = 0;
+        float   presence_prob         = NAN;
+        float   null_logit_margin     = NAN;
+        float   null_logit_margin_min = NAN;
+        bool    eos                   = false;
+        bool    cap                   = false;
+    };
+
+    std::vector<TsRow> ts_rows;
 
     CohereV2Session() = default;
     ~CohereV2Session() override;

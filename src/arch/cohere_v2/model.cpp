@@ -1,6 +1,7 @@
 // arch/cohere_v2/model.cpp - Cohere Transcribe 2 family handler: load,
 // session, single-utterance run (with the reference's long-form chunking),
-// and the offline batch (encoder per utterance, decoder batched).
+// the offline batch (encoder per utterance, decoder batched), and the
+// target-speaker calls of transcribe/cohere_v2.h.
 //
 // Reference: Transformers (cohere_asr_v2 modeling /
 // processing, cohere_asr feature extraction). See cohere_v2.h for the
@@ -16,7 +17,9 @@
 #include "gguf.h"
 #include "longform.h"
 #include "text.h"
+#include "transcribe-abi.h"
 #include "transcribe-allowed-languages.h"
+#include "transcribe-api-guard.h"
 #include "transcribe-arch.h"
 #include "transcribe-backend.h"
 #include "transcribe-batch-util.h"
@@ -29,6 +32,9 @@
 #include "transcribe-mel.h"
 #include "transcribe-meta.h"
 #include "transcribe-token-stats.h"
+#include "transcribe/cohere_v2.h"
+#include "ts_adapter.h"
+#include "ts_sidecar.h"
 #include "weights.h"
 
 #include <algorithm>
@@ -53,6 +59,7 @@ static_assert(std::is_base_of_v<transcribe_model, CohereV2Model>);
 static_assert(std::is_base_of_v<transcribe_session, CohereV2Session>);
 
 CohereV2Model::~CohereV2Model() {
+    ts_adapter.reset();  // its buffer goes before the backends
     if (f32_ctx != nullptr) {
         ggml_free(f32_ctx);
         f32_ctx = nullptr;
@@ -363,6 +370,7 @@ transcribe_status load_header(Loader &                             loader,
     m->arch    = &arch;
     m->variant = loader.variant().empty() ? std::string("cohere-transcribe-2.0") : loader.variant();
     m->backend.clear();
+    m->path = loader.path();
 
     apply_family_invariants(*m);
     m->caps.n_languages = 0;
@@ -707,17 +715,28 @@ struct Encoded {
     std::vector<float> enc_dec;  // [T_valid, D] row-major
     std::vector<float> ctc;      // [T_full, n_classes] (heads)
     std::vector<float> wbh;      // [L, 2] (heads)
-    int64_t            mel_us = 0;
-    int64_t            enc_us = 0;
+    int64_t            mel_us         = 0;
+    int64_t            enc_us         = 0;
+    // Target-speaker runs: the presence head's logit and the null-bias deltas
+    // [layer][head].
+    float              presence_logit = NAN;
+    std::vector<float> null_delta;
+    // block0_only runs: [T_valid, d], and none of the above but the lengths.
+    std::vector<float> block0;
 };
 
 struct EncodeOptions {
-    bool         heads         = false;
-    DumpLevel    dump          = DumpLevel::None;
-    bool         long_form     = false;
+    bool              heads         = false;
+    DumpLevel         dump          = DumpLevel::None;
+    bool              long_form     = false;
     // Batch parity dumps: "" = single path (dec.enc_out, wbh.logits),
     // ".b<i>" = batched utterance i; nullptr = none.
-    const char * parity_suffix = nullptr;
+    const char *      parity_suffix = nullptr;
+    // Target-speaker run: the sidecar and the inputs of n_rows rows.
+    const TsAdapter * ts            = nullptr;
+    const TsInputs *  ts_in         = nullptr;
+    // Block 0's output only (the enrollment vector).
+    bool              block0_only   = false;
 };
 
 // Encodes one piece of audio into `n_rows` results: one per speaker row.
@@ -792,6 +811,8 @@ transcribe_status encode_piece(CohereV2Session *     s,
     cfg.heads        = opt.heads;
     cfg.dump_level   = opt.dump;
     cfg.long_form    = opt.long_form;
+    cfg.ts           = opt.ts;
+    cfg.block0_only  = opt.block0_only;
     {
         using transcribe::BackendKind;
         const BackendKind k = m->plan.primary_kind;
@@ -831,6 +852,9 @@ transcribe_status encode_piece(CohereV2Session *     s,
             [&]() {
                 ggml_backend_tensor_set(eg.mel_in, s->mel_buf.data(), 0, s->mel_buf.size() * sizeof(float));
                 fill_encoder_inputs(eg, hp, dump_rope ? &cos_tab : nullptr, dump_rope ? &sin_tab : nullptr);
+                if (eg.ts != nullptr) {
+                    eg.ts->upload(*opt.ts_in);
+                }
             },
             "encoder");
         st != TRANSCRIBE_OK) {
@@ -843,6 +867,10 @@ transcribe_status encode_piece(CohereV2Session *     s,
         to.resize(n);
         ggml_backend_tensor_get(t, to.data(), static_cast<size_t>(row) * t->nb[2], n * sizeof(float));
     };
+    if (opt.block0_only) {
+        read_row(eg.block0, 0, static_cast<size_t>(hp.enc_d_model) * out.T_valid, out.block0);
+        return TRANSCRIBE_OK;
+    }
     for (int g = 0; g < n_rows; ++g) {
         Encoded & r = rows[g];
         if (g > 0) {
@@ -858,6 +886,13 @@ transcribe_status encode_piece(CohereV2Session *     s,
         } else {
             r.ctc.clear();
             r.wbh.clear();
+        }
+        if (eg.ts != nullptr) {
+            const size_t at = static_cast<size_t>(g);
+            ggml_backend_tensor_get(eg.ts->presence, &r.presence_logit, at * sizeof(float), sizeof(float));
+            r.null_delta.resize(kTsHeads);
+            ggml_backend_tensor_get(eg.ts->delta, r.null_delta.data(), at * kTsHeads * sizeof(float),
+                                    kTsHeads * sizeof(float));
         }
     }
 
@@ -896,6 +931,9 @@ struct StreamOut {
     // The prefill's logits at the prompt's language slot (row P-2, which
     // predicts it) over hp.prompt_language_ids, when requested.
     std::vector<float>                  lang_scores;
+    // Target-speaker runs: null score minus the log-sum-exp of the audio
+    // scores at the last prompt token, [layer][head].
+    std::vector<float>                  null_margin;
 };
 
 struct DecodeRequest {
@@ -915,10 +953,19 @@ struct DecodeRequest {
     // The caches already hold these streams' cross K/V (a probe just ran on
     // the same encoder outputs): skip recomputing it.
     bool                                      reuse_cross_kv = false;
+    // Target-speaker run: every stream's cross-attention gets the sidecar's
+    // null slot, biased by its Encoded::null_delta.
+    const TsAdapter *                         ts             = nullptr;
 };
 
-KvCache *
-ensure_cache(CohereV2Session * s, CohereV2Model * m, size_t idx, int n_ctx, int T, ggml_type type, bool flash_layout) {
+KvCache * ensure_cache(CohereV2Session * s,
+                       CohereV2Model *   m,
+                       size_t            idx,
+                       int               n_ctx,
+                       int               T,
+                       ggml_type         type,
+                       bool              flash_layout,
+                       bool              null_slot) {
     if (s->caches.size() <= idx) {
         s->caches.resize(idx + 1);
     }
@@ -926,8 +973,9 @@ ensure_cache(CohereV2Session * s, CohereV2Model * m, size_t idx, int n_ctx, int 
     if (!c) {
         c = std::make_unique<KvCache>();
     }
-    if (c->buffer == nullptr || c->n_ctx != n_ctx || c->T != T || c->type != type || c->flash_layout != flash_layout) {
-        if (!c->init(m->plan.primary, m->hparams, n_ctx, T, type, flash_layout)) {
+    if (c->buffer == nullptr || c->n_ctx != n_ctx || c->T != T || c->type != type || c->flash_layout != flash_layout ||
+        c->null_slot != null_slot) {
+        if (!c->init(m->plan.primary, m->hparams, n_ctx, T, type, flash_layout, null_slot)) {
             return nullptr;
         }
     }
@@ -973,10 +1021,14 @@ transcribe_status decode_streams(CohereV2Session *                    s,
         backend_supports_flash_attn(m->plan.primary, hp.dec_head_dim, hp.dec_n_heads, hp.dec_n_kv_heads, req.kv_type) &&
         backend_supports_flash_attn(m->plan.primary, hp.dec_head_dim, hp.dec_n_heads, hp.dec_n_heads, req.kv_type);
     transcribe::flash::apply_env_overrides(enc_flash_unused, dec_flash);
+    if (req.ts != nullptr) {
+        dec_flash = false;  // the null slot's bias needs the explicit scores
+    }
 
     std::vector<DecStream> streams(B);
     for (int b = 0; b < B; ++b) {
-        KvCache * c = ensure_cache(s, m, static_cast<size_t>(b), req.cap, encs[b]->T_valid, req.kv_type, dec_flash);
+        KvCache * c = ensure_cache(s, m, static_cast<size_t>(b), req.cap, encs[b]->T_valid, req.kv_type, dec_flash,
+                                   req.ts != nullptr);
         if (c == nullptr) {
             log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: KV cache allocation failed (out of memory)", kTag);
             return TRANSCRIBE_ERR_OOM;
@@ -990,7 +1042,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
         if (const auto st = new_compute_ctx(s, 4096, 1024); st != TRANSCRIBE_OK) {
             return st;
         }
-        CrossKvGraph cg = build_cross_kv_graph(s->compute_ctx, m->weights, hp, *c);
+        CrossKvGraph cg = build_cross_kv_graph(s->compute_ctx, m->weights, hp, *c, req.ts);
         if (const auto st = alloc_and_compute(
                 s, cg.graph,
                 [&]() {
@@ -1000,6 +1052,20 @@ transcribe_status decode_streams(CohereV2Session *                    s,
                 "cross-kv");
             st != TRANSCRIBE_OK) {
             return st;
+        }
+        if (req.ts != nullptr) {
+            // Slot S - 1 of every head takes this row's null bias.
+            const size_t       S = static_cast<size_t>(c->cross_slots());
+            std::vector<float> bias(S * kTsHeads, 0.0f);
+            for (size_t i = 0; i < kTsHeads; ++i) {
+                bias[i * S + S - 1] = req.ts->null_logit_bias[i] + encs[b]->null_delta[i];
+            }
+            ggml_backend_tensor_set(c->cross_bias, bias.data(), 0, bias.size() * sizeof(float));
+            if (req.dump >= DumpLevel::Full) {
+                const std::string sfx = ".row" + std::to_string(b);
+                transcribe::debug::dump_tensor(("dec.cross.k" + sfx).c_str(), c->cross_k, kTag);
+                transcribe::debug::dump_tensor(("dec.cross.v" + sfx).c_str(), c->cross_v, kTag);
+            }
         }
     }
 
@@ -1029,9 +1095,10 @@ transcribe_status decode_streams(CohereV2Session *                    s,
         DecodeOptions opt;
         opt.n_tok         = P;
         opt.force_vec_dot = force_for(P, B);
-        opt.dumps_decoder = single && !req.long_form && req.dump >= DumpLevel::Decoder;
+        opt.dumps_decoder = (single || req.ts != nullptr) && !req.long_form && req.dump >= DumpLevel::Decoder;
         opt.dumps_full    = single && !req.long_form && req.dump >= DumpLevel::Full;
         opt.use_flash     = dec_flash;
+        opt.cross_scores  = req.ts != nullptr;
         if (const auto st = new_compute_ctx(s, 65536, 16384); st != TRANSCRIBE_OK) {
             return st;
         }
@@ -1070,6 +1137,24 @@ transcribe_status decode_streams(CohereV2Session *                    s,
         }
         if (req.probe_only) {
             return TRANSCRIBE_OK;
+        }
+        for (size_t i = 0; i < dg.cross_scores.size(); ++i) {
+            const ggml_tensor * t = dg.cross_scores[i];  // [S, P, H], layer-major over the streams
+            std::vector<float>  score(static_cast<size_t>(t->ne[0]));
+            for (int64_t h = 0; h < t->ne[2]; ++h) {
+                ggml_backend_tensor_get(t, score.data(), static_cast<size_t>(h) * t->nb[2] + (P - 1) * t->nb[1],
+                                        score.size() * sizeof(float));
+                const float null = score.back();
+                score.pop_back();
+                const float max = *std::max_element(score.begin(), score.end());
+                double      sum = 0.0;
+                for (float x : score) {
+                    sum += std::exp(static_cast<double>(x - max));
+                }
+                outs[i % static_cast<size_t>(B)].null_margin.push_back(
+                    static_cast<float>(null - (max + std::log(sum))));
+                score.push_back(null);
+            }
         }
         std::vector<int32_t> am(static_cast<size_t>(P) * B);
         ggml_backend_tensor_get(dg.argmax, am.data(), 0, am.size() * sizeof(int32_t));
@@ -1183,6 +1268,9 @@ transcribe_status decode_streams(CohereV2Session *                    s,
                 st != TRANSCRIBE_OK) {
                 return st;
             }
+        }
+        if (req.ts != nullptr && step == 1 && req.dump >= DumpLevel::Decoder) {
+            transcribe::debug::dump_tensor("dec.logits_raw.step1", dg.logits, kTag);
         }
         if (single && step == 8 && !req.long_form && req.dump >= DumpLevel::Full) {
             // dec.logits_raw.gen8: decode step 8 (step 0 = prefill; step k
@@ -1619,6 +1707,7 @@ transcribe_status run(transcribe_session *          session,
         return st;
     }
     s->clear_result();
+    s->ts_rows.clear();
     return transcribe_one(s, m, pcm, static_cast<size_t>(n_samples), rc, /*allow_dumps=*/true);
 }
 
@@ -1648,6 +1737,7 @@ transcribe_status run_batch(transcribe_session *          session,
     if (const auto st = make_run_config(s, m, params, rc); st != TRANSCRIBE_OK) {
         return st;
     }
+    s->ts_rows.clear();
     const HParams & hp = m->hparams;
     ChunkerParams   cp;
     cp.sample_rate      = hp.fe_sample_rate;
@@ -1842,6 +1932,419 @@ transcribe_status run_batch(transcribe_session *          session,
     return TRANSCRIBE_OK;
 }
 
+// ---------------------------------------------------------------------------
+// Target speaker (transcribe/cohere_v2.h)
+// ---------------------------------------------------------------------------
+
+// The model behind a public handle, when it is one of ours.
+transcribe_status family_model(transcribe_model * model, CohereV2Model *& out) {
+    if (model == nullptr) {
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    if (model->arch != &arch) {
+        return TRANSCRIBE_ERR_UNSUPPORTED_ARCH;
+    }
+    out = static_cast<CohereV2Model *>(model);
+    return TRANSCRIBE_OK;
+}
+
+std::shared_ptr<const TsAdapter> current_adapter(const CohereV2Model * m) {
+    std::lock_guard<std::mutex> lock(m->ts_mutex);
+    return m->ts_adapter;
+}
+
+// Whether the sidecar was trained on this very model and its prompt.
+transcribe_status check_ts_base(CohereV2Model * m, const TsSidecar & file, const char * given_sha, std::string & why) {
+    const HParams & hp = m->hparams;
+    if (hp.enc_d_model != 768 || hp.enc_n_layers != 24 || hp.enc_n_heads != 8 || hp.dec_d_model != 1024 ||
+        hp.dec_n_layers != 4 || hp.dec_n_heads != 8) {
+        why = "the loaded model is not cohere-transcribe-2.0-nano";
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    std::vector<int32_t> prompt = hp.prompt_prefix_ids;
+    for (size_t i = 0; i < hp.prompt_styles.size(); ++i) {
+        if (hp.prompt_styles[i] == "verbatim") {
+            prompt.push_back(hp.prompt_style_ids[i]);
+        }
+    }
+    for (size_t i = 0; i < hp.prompt_languages.size(); ++i) {
+        if (hp.prompt_languages[i] == "en") {
+            prompt.push_back(hp.prompt_language_ids[i]);
+        }
+    }
+    if (file.prompt_ids != prompt || file.pad_id != hp.pad_id || file.eos_id != hp.eos_id) {
+        why = "prompt_ids / pad_id / eos_id are not the loaded model's English verbatim prompt";
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    std::string sha;
+    if (given_sha != nullptr) {
+        sha = given_sha;
+    } else {
+        {
+            std::lock_guard<std::mutex> lock(m->ts_mutex);
+            sha = m->file_sha256;
+        }
+        if (sha.empty()) {
+            sha = ts_file_sha256(m->path);
+            if (sha.empty()) {
+                why = "cannot read the model file to check base_sha256";
+                return TRANSCRIBE_ERR_FILE_NOT_FOUND;
+            }
+            std::lock_guard<std::mutex> lock(m->ts_mutex);
+            m->file_sha256 = sha;
+        }
+    }
+    if (file.base_sha256 != sha) {
+        why = "the sidecar belongs to base model " + file.base_sha256 + ", the loaded file is " + sha;
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    return TRANSCRIBE_OK;
+}
+
+transcribe_status ts_attach(transcribe_model *                            model,
+                            const char *                                  path,
+                            const transcribe_cohere_v2_ts_attach_params * params) {
+    CohereV2Model * m = nullptr;
+    if (const auto st = family_model(model, m); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (const auto st = reject_metadata_only(model, "transcribe_cohere_v2_ts_attach"); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (path == nullptr || path[0] == '\0') {
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    const char * sha = nullptr;
+    if (params != nullptr) {
+        if (const auto st = check_input_struct_size(
+                params->struct_size, TRANSCRIBE_FIELD_END(transcribe_cohere_v2_ts_attach_params, base_sha256));
+            st != TRANSCRIBE_OK) {
+            return st;
+        }
+        sha = params->base_sha256;
+    }
+    std::vector<uint8_t> bytes;
+    TsSidecar            file;
+    std::string          why;
+    transcribe_status    st = ts_read_file(path, bytes, why);
+    if (st == TRANSCRIBE_OK) {
+        st = ts_parse_sidecar(bytes, file, why);
+    }
+    if (st == TRANSCRIBE_OK) {
+        st = check_ts_base(m, file, sha, why);
+    }
+    if (st != TRANSCRIBE_OK) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: target-speaker sidecar rejected: %s", kTag, why.c_str());
+        return st;
+    }
+    std::shared_ptr<const TsAdapter> ad = ts_create_adapter(file, m->plan.primary, promotes_weights(*m));
+    if (ad == nullptr) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: no memory for the target-speaker sidecar", kTag);
+        return TRANSCRIBE_ERR_OOM;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m->ts_mutex);
+        m->ts_adapter.swap(ad);
+    }
+    log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "%s: attached target-speaker sidecar %s (%s, %s weights, step %u)", kTag,
+            file.variant.c_str(), file.profile_name.c_str(), file.weights_source.c_str(), file.step);
+    return TRANSCRIBE_OK;
+}
+
+transcribe_status ts_solo_embedding(transcribe_session * session, const float * pcm, int n_samples, float * out) {
+    CohereV2Model * m = nullptr;
+    if (session == nullptr || pcm == nullptr || out == nullptr || n_samples <= 0) {
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    if (const auto st = family_model(session->model, m); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    const auto ad = current_adapter(m);
+    if (ad == nullptr || session->stream_state == TRANSCRIBE_STREAM_ACTIVE) {
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    const int sr = m->hparams.fe_sample_rate;
+    if (n_samples < sr / 4) {
+        return TRANSCRIBE_ERR_INPUT_TOO_SHORT;
+    }
+    n_samples = std::min(n_samples, 8 * sr);
+    if (!pcm_is_finite(pcm, n_samples)) {
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    auto *              s = static_cast<CohereV2Session *>(session);
+    ScratchReleaseGuard release;
+    release.session = s;
+    release.armed   = true;
+
+    Encoded       enc;
+    EncodeOptions eo;
+    eo.block0_only = true;
+    if (const auto st = encode_piece(s, m, pcm, static_cast<size_t>(n_samples), eo, &enc, 1); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    // Mean over the speech frames, or over all when there is hardly any.
+    std::vector<float> w   = ts_solo_weights(pcm, static_cast<size_t>(n_samples));
+    double             sum = 0.0;
+    for (float x : w) {
+        sum += x;
+    }
+    if (!(sum > 1.0)) {
+        std::fill(w.begin(), w.end(), 1.0f);
+        sum = static_cast<double>(w.size());
+    }
+    const size_t        d = ad->solo_mean.size();
+    std::vector<double> v(d, 0.0);
+    for (size_t t = 0; t < w.size(); ++t) {
+        for (size_t i = 0; i < d; ++i) {
+            v[i] += static_cast<double>(w[t]) * enc.block0[t * d + i];
+        }
+    }
+    double sq = 0.0;
+    for (size_t i = 0; i < d; ++i) {
+        v[i] = v[i] / sum - ad->solo_mean[i];
+        sq += v[i] * v[i];
+    }
+    const double norm = std::sqrt(sq);
+    for (size_t i = 0; i < d; ++i) {
+        // Through f16, as the training cache stores them.
+        out[i] = norm > 1e-6 ? ggml_fp16_to_fp32(ggml_fp32_to_fp16(static_cast<float>(v[i] / norm))) : 0.0f;
+    }
+    return TRANSCRIBE_OK;
+}
+
+// Checks one request and lays its rows out for the encoder. Reads nothing of
+// the session's results, so a rejection leaves them alone.
+transcribe_status check_ts_request(const transcribe_cohere_v2_ts_params & p,
+                                   const HParams &                        hp,
+                                   std::vector<int32_t> &                 ids,
+                                   std::unique_ptr<TsInputs> &            in) {
+    auto bad = [](const char * why, transcribe_status st = TRANSCRIBE_ERR_INVALID_ARG) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: target-speaker request rejected: %s", kTag, why);
+        return st;
+    };
+    if (p.pcm == nullptr || p.activity == nullptr || p.n_samples <= 0) {
+        return bad("pcm and activity are required");
+    }
+    if (p.n_rows < 1 || p.n_rows > TRANSCRIBE_COHERE_V2_TS_MAX_ROWS) {
+        return bad("n_rows must be 1 to 8");
+    }
+    if (p.start_sample < 0) {
+        return bad("start_sample is negative");
+    }
+    if (p.n_samples > TRANSCRIBE_COHERE_V2_TS_MAX_SAMPLES) {
+        return bad("more than 480000 samples (30 s); split the audio first", TRANSCRIBE_ERR_INPUT_TOO_LONG);
+    }
+    if (p.n_samples < 2 * hp.fe_hop_length) {
+        return bad("fewer than 320 samples", TRANSCRIBE_ERR_INPUT_TOO_SHORT);
+    }
+    if (p.language != nullptr && std::strcmp(p.language, "en") != 0) {
+        return bad("the sidecars transcribe English only", TRANSCRIBE_ERR_UNSUPPORTED_LANGUAGE);
+    }
+    const int ts = enum_field_raw(&p.timestamps);
+    if (ts == TRANSCRIBE_TIMESTAMPS_TOKEN) {
+        return bad("the model does not time tokens", TRANSCRIBE_ERR_UNSUPPORTED_TIMESTAMPS);
+    }
+    if (ts < TRANSCRIBE_TIMESTAMPS_NONE || ts > TRANSCRIBE_TIMESTAMPS_TOKEN) {
+        return bad("unknown timestamps kind");
+    }
+    const int L = p.n_samples / hp.fe_hop_length;
+    const int V = ts_n_frames(L);
+    if (p.activity_frame_ms != 80 && p.activity_frame_ms != 10) {
+        return bad("activity_frame_ms must be 80 or 10");
+    }
+    if (p.n_activity_frames != (p.activity_frame_ms == 80 ? V : L)) {
+        return bad("n_activity_frames does not match n_samples");
+    }
+    const size_t G = static_cast<size_t>(p.n_rows);
+    for (size_t g = 0; g < G; ++g) {
+        const int32_t id = p.row_ids != nullptr ? p.row_ids[g] : static_cast<int32_t>(g);
+        if (std::find(ids.begin(), ids.end(), id) != ids.end()) {
+            return bad("row_ids repeat");
+        }
+        ids.push_back(id);
+    }
+    if (!pcm_is_finite(p.pcm, p.n_samples)) {
+        return bad("pcm has non-finite samples");
+    }
+    const size_t n_act = G * static_cast<size_t>(p.n_activity_frames);
+    for (size_t i = 0; i < n_act; ++i) {
+        if (!(p.activity[i] >= 0.0f && p.activity[i] <= 1.0f)) {
+            return bad("activity must be within 0 and 1");
+        }
+    }
+    const size_t       d = TRANSCRIBE_COHERE_V2_TS_EMBED_DIM;
+    std::vector<float> query(G * d, 0.0f);
+    if (p.query != nullptr) {
+        std::copy(p.query, p.query + query.size(), query.begin());
+    }
+    for (size_t g = 0; g < G; ++g) {
+        double sq = 0.0;
+        for (size_t i = 0; i < d; ++i) {
+            sq += static_cast<double>(query[g * d + i]) * query[g * d + i];
+        }
+        // Exactly zero, or unit length to within the f16 rounding.
+        if (!(sq == 0.0 || std::fabs(std::sqrt(sq) - 1.0) < 1e-2)) {
+            return bad("each query must have unit length or be all zero");
+        }
+    }
+    std::vector<float> a80;
+    const float *      a = p.activity;
+    if (p.activity_frame_ms == 10) {
+        a80.resize(G * static_cast<size_t>(V));
+        for (size_t g = 0; g < G; ++g) {
+            ts_activity_to_80ms(a + g * static_cast<size_t>(L), L, V, a80.data() + g * static_cast<size_t>(V));
+        }
+        a = a80.data();
+    }
+    in = std::make_unique<TsInputs>(p.n_rows, V, a, query.data());
+    return TRANSCRIBE_OK;
+}
+
+transcribe_status ts_run(transcribe_session * session, const transcribe_cohere_v2_ts_params * params) {
+    CohereV2Model * m = nullptr;
+    if (session == nullptr || params == nullptr) {
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    if (const auto st = family_model(session->model, m); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (const auto st = check_input_struct_size(params->struct_size,
+                                                TRANSCRIBE_FIELD_END(transcribe_cohere_v2_ts_params, timestamps));
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    auto *     s  = static_cast<CohereV2Session *>(session);
+    const auto ad = current_adapter(m);
+    if (ad == nullptr) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: no target-speaker sidecar is attached", kTag);
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    if (s->stream_state == TRANSCRIBE_STREAM_ACTIVE) {
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    std::vector<int32_t>      ids;
+    std::unique_ptr<TsInputs> in;
+    if (const auto st = check_ts_request(*params, m->hparams, ids, in); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    transcribe::debug::init();
+    transcribe_run_params rp;
+    transcribe_run_params_init(&rp);
+    rp.language         = "en";
+    rp.transcript_style = TRANSCRIBE_TRANSCRIPT_STYLE_VERBATIM;
+    rp.timestamps       = params->timestamps;
+    RunConfig rc;
+    if (const auto st = make_run_config(s, m, &rp, rc); st != TRANSCRIBE_OK) {
+        return st;
+    }
+
+    // Committed: the previous result goes, and only a complete group of rows
+    // replaces it.
+    ScratchReleaseGuard release;
+    release.session = s;
+    release.armed   = true;
+    s->clear_result();
+    s->batch_results.clear();
+    s->ts_rows.clear();
+    s->was_aborted           = false;
+    s->was_truncated         = false;
+    s->stopped_on_repetition = false;
+    s->stream_state          = TRANSCRIBE_STREAM_IDLE;
+    if (s->poll_abort()) {
+        return TRANSCRIBE_ERR_ABORTED;
+    }
+
+    const int            G = params->n_rows;
+    std::vector<Encoded> encs(static_cast<size_t>(G));
+    EncodeOptions        eo;
+    eo.heads = rc.want_words();
+    eo.dump  = rc.dump;
+    eo.ts    = ad.get();
+    eo.ts_in = in.get();
+    if (const auto st = encode_piece(s, m, params->pcm, static_cast<size_t>(params->n_samples), eo, encs.data(), G);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (s->poll_abort()) {
+        return TRANSCRIBE_ERR_ABORTED;
+    }
+
+    std::vector<const Encoded *> ep;
+    for (const Encoded & e : encs) {
+        ep.push_back(&e);
+    }
+    const int64_t          t_dec0 = ggml_time_us();
+    std::vector<StreamOut> outs;
+    DecodeRequest          dr;
+    dr.prompt      = &rc.prompt;
+    dr.cap         = rc.cap;
+    dr.kv_type     = rc.kv_type;
+    dr.dump        = rc.dump;
+    dr.token_stats = rc.want_tokens;
+    dr.ts          = ad.get();
+    if (const auto st = decode_streams(s, m, ep, dr, outs); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    const int64_t dper = (ggml_time_us() - t_dec0) / G;
+
+    // Stage the rows, then publish them together.
+    std::vector<transcribe_session::ResultSet> results(static_cast<size_t>(G));
+    std::vector<CohereV2Session::TsRow>        rows(static_cast<size_t>(G));
+    const int64_t                              t0_ms     = params->start_sample / (m->hparams.fe_sample_rate / 1000);
+    bool                                       any_trunc = false;
+    for (size_t g = 0; g < results.size(); ++g) {
+        std::vector<PieceResult> pieces(1);
+        PieceResult &            pr = pieces[0];
+        pr.n_mel_valid              = encs[g].n_mel_valid;
+        pr.text                     = m->text.decode(outs[g].generated.data(), outs[g].generated.size());
+        pr.truncated                = outs[g].truncated;
+        set_tokens(m->text, outs[g], pr);
+        if (rc.want_words()) {
+            align_piece(m, rc, encs[g], false, pr);
+        }
+        log_alignment_errors(pieces);
+        auto & rs = results[g];
+        assemble_result(m, rc, pieces, rs);
+        if (rc.ts_kind != TRANSCRIBE_TIMESTAMPS_NONE) {
+            for (auto & seg : rs.segments) {
+                seg.t0_ms += t0_ms;
+                seg.t1_ms += t0_ms;
+            }
+            for (auto & w : rs.words) {
+                w.t0_ms += t0_ms;
+                w.t1_ms += t0_ms;
+            }
+        }
+        rs.t_mel_us    = encs[g].mel_us;
+        rs.t_encode_us = encs[g].enc_us;
+        rs.t_decode_us = dper;
+        rs.status      = outs[g].truncated ? TRANSCRIBE_ERR_OUTPUT_TRUNCATED : TRANSCRIBE_OK;
+        any_trunc      = any_trunc || outs[g].truncated;
+
+        auto & row        = rows[g];
+        row.id            = ids[g];
+        row.presence_prob = 1.0f / (1.0f + std::exp(-encs[g].presence_logit));
+        double sum        = 0.0;
+        for (float x : outs[g].null_margin) {
+            sum += x;
+        }
+        row.null_logit_margin     = static_cast<float>(sum / static_cast<double>(outs[g].null_margin.size()));
+        row.null_logit_margin_min = *std::min_element(outs[g].null_margin.begin(), outs[g].null_margin.end());
+        row.eos                   = outs[g].eos;
+        row.cap                   = outs[g].truncated;
+        if (rc.dump >= DumpLevel::Decoder && !outs[g].generated.empty()) {
+            const std::vector<float> gen(outs[g].generated.begin(), outs[g].generated.end());  // specials included
+            const long long          n = static_cast<long long>(gen.size());
+            transcribe::debug::dump_host_f32(("dec.generated.row" + std::to_string(g)).c_str(), gen.data(), n, &n, 1,
+                                             kTag);
+        }
+    }
+    s->batch_results = std::move(results);
+    s->ts_rows       = std::move(rows);
+    s->was_truncated = any_trunc;
+    return TRANSCRIBE_OK;
+}
+
 }  // namespace
 
 extern const Arch arch = {
@@ -1860,3 +2363,130 @@ extern const Arch arch = {
 };
 
 }  // namespace transcribe::cohere_v2
+
+extern "C" {
+
+TRANSCRIBE_API void transcribe_cohere_v2_ts_attach_params_init(transcribe_cohere_v2_ts_attach_params * params) {
+    transcribe::init_sized(params);
+}
+
+TRANSCRIBE_API void transcribe_cohere_v2_ts_info_init(transcribe_cohere_v2_ts_info * out) {
+    transcribe::init_sized(out);
+}
+
+TRANSCRIBE_API void transcribe_cohere_v2_ts_params_init(transcribe_cohere_v2_ts_params * params) {
+    transcribe::init_sized(params);
+    if (params != nullptr) {
+        params->activity_frame_ms = 80;
+        params->timestamps        = TRANSCRIBE_TIMESTAMPS_AUTO;
+    }
+}
+
+TRANSCRIBE_API void transcribe_cohere_v2_ts_row_init(transcribe_cohere_v2_ts_row * out) {
+    transcribe::init_sized(out);
+}
+
+TRANSCRIBE_API transcribe_status transcribe_cohere_v2_ts_attach(transcribe_model *                            model,
+                                                                const char *                                  path,
+                                                                const transcribe_cohere_v2_ts_attach_params * params) {
+    return transcribe::api_guard_status("transcribe_cohere_v2_ts_attach",
+                                        [&] { return transcribe::cohere_v2::ts_attach(model, path, params); });
+}
+
+TRANSCRIBE_API transcribe_status transcribe_cohere_v2_ts_detach(transcribe_model * model) {
+    return transcribe::api_guard_status("transcribe_cohere_v2_ts_detach", [&] {
+        transcribe::cohere_v2::CohereV2Model * m = nullptr;
+        if (const auto st = transcribe::cohere_v2::family_model(model, m); st != TRANSCRIBE_OK) {
+            return st;
+        }
+        std::shared_ptr<const transcribe::cohere_v2::TsAdapter> old;  // freed outside the lock
+        std::lock_guard<std::mutex>                             lock(m->ts_mutex);
+        m->ts_adapter.swap(old);
+        return TRANSCRIBE_OK;
+    });
+}
+
+TRANSCRIBE_API transcribe_status transcribe_cohere_v2_ts_get_info(const transcribe_model *       model,
+                                                                  transcribe_cohere_v2_ts_info * out) {
+    return transcribe::api_guard_status("transcribe_cohere_v2_ts_get_info", [&] {
+        if (model == nullptr || out == nullptr) {
+            return TRANSCRIBE_ERR_INVALID_ARG;
+        }
+        if (model->arch != &transcribe::cohere_v2::arch) {
+            return TRANSCRIBE_ERR_UNSUPPORTED_ARCH;
+        }
+        if (const auto st = transcribe::check_struct_size(
+                out->struct_size, TRANSCRIBE_FIELD_END(transcribe_cohere_v2_ts_info, weights_source));
+            st != TRANSCRIBE_OK) {
+            return st;
+        }
+        transcribe_cohere_v2_ts_info staged{};
+        staged.struct_size = out->struct_size;
+        const auto ad =
+            transcribe::cohere_v2::current_adapter(static_cast<const transcribe::cohere_v2::CohereV2Model *>(model));
+        if (ad != nullptr) {
+            staged.attached       = true;
+            staged.step           = ad->step;
+            staged.variant        = ad->variant.c_str();
+            staged.profile        = ad->profile.c_str();
+            staged.weights_source = ad->weights_source.c_str();
+        }
+        transcribe::copy_out_prefix(out, &staged, out->struct_size, sizeof(staged));
+        return TRANSCRIBE_OK;
+    });
+}
+
+TRANSCRIBE_API int transcribe_cohere_v2_ts_n_frames(int n_samples) {
+    return n_samples > 0 ? transcribe::cohere_v2::ts_n_frames(n_samples / 160) : 0;
+}
+
+TRANSCRIBE_API transcribe_status transcribe_cohere_v2_ts_solo_embedding(transcribe_session * session,
+                                                                        const float *        pcm,
+                                                                        int                  n_samples,
+                                                                        float *              out) {
+    return transcribe::api_guard_status("transcribe_cohere_v2_ts_solo_embedding", [&] {
+        return transcribe::cohere_v2::ts_solo_embedding(session, pcm, n_samples, out);
+    });
+}
+
+TRANSCRIBE_API transcribe_status transcribe_cohere_v2_ts_run(transcribe_session *                   session,
+                                                             const transcribe_cohere_v2_ts_params * params) {
+    return transcribe::api_guard_status("transcribe_cohere_v2_ts_run",
+                                        [&] { return transcribe::cohere_v2::ts_run(session, params); });
+}
+
+TRANSCRIBE_API transcribe_status transcribe_cohere_v2_ts_get_row(const transcribe_session *    session,
+                                                                 int                           i,
+                                                                 transcribe_cohere_v2_ts_row * out) {
+    return transcribe::api_guard_status("transcribe_cohere_v2_ts_get_row", [&] {
+        if (session == nullptr || out == nullptr || session->model == nullptr) {
+            return TRANSCRIBE_ERR_INVALID_ARG;
+        }
+        if (session->model->arch != &transcribe::cohere_v2::arch) {
+            return TRANSCRIBE_ERR_UNSUPPORTED_ARCH;
+        }
+        if (const auto st = transcribe::check_struct_size(out->struct_size,
+                                                          TRANSCRIBE_FIELD_END(transcribe_cohere_v2_ts_row, cap_hit));
+            st != TRANSCRIBE_OK) {
+            return st;
+        }
+        const auto * s = static_cast<const transcribe::cohere_v2::CohereV2Session *>(session);
+        if (i < 0 || static_cast<size_t>(i) >= s->ts_rows.size() || s->batch_results.size() != s->ts_rows.size()) {
+            return TRANSCRIBE_ERR_INVALID_ARG;
+        }
+        const auto &                row = s->ts_rows[static_cast<size_t>(i)];
+        transcribe_cohere_v2_ts_row staged{};
+        staged.struct_size           = out->struct_size;
+        staged.row_id                = row.id;
+        staged.status                = s->batch_results[static_cast<size_t>(i)].status;
+        staged.presence_prob         = row.presence_prob;
+        staged.null_logit_margin     = row.null_logit_margin;
+        staged.eos_hit               = row.eos;
+        staged.cap_hit               = row.cap;
+        staged.null_logit_margin_min = row.null_logit_margin_min;
+        transcribe::copy_out_prefix(out, &staged, out->struct_size, sizeof(staged));
+        return TRANSCRIBE_OK;
+    });
+}
+
+}  // extern "C"

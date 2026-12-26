@@ -373,3 +373,31 @@ Implementation: `src/arch/cohere_v2/` (forward map:
 - Boundary-head GroupNorm uses `ggml_group_norm` (double accumulation on CPU);
   `ggml_norm` on Apple builds reduces in f32 via vDSP and was measurably less
   accurate than the reference on long pieces (fixed at the 2B Stage 4).
+
+## Target-speaker sidecar (nano)
+
+`transcribe_cohere_v2_ts_*` (`include/transcribe/cohere_v2.h`) attaches a
+separate GGUF to a loaded nano and transcribes one recording once per speaker
+row (1 to 8 rows, at most 30 s, English). Code: `ts_sidecar.{h,cpp}` (file
+contract), `ts_adapter.{h,cpp}` (weights and graph), hooks in the encoder and
+decoder builders, `ts_run` in `model.cpp`.
+
+- Three networks share one contract: `sub_kernel` / `sub_kernel_ln` (a speaker
+  kernel on the subsampler output), `cohere_ts` (conditioning in the encoder
+  blocks) and `cohere_ts_v2` (both). All have a presence head and a learned
+  null key/value slot in every decoder cross-attention. Only
+  `frame_policy = valid_v1` is accepted; the pilots' `gn8_time` kernel norm is
+  refused by name.
+- The reader takes exactly the nine layouts (three networks in f32, f16,
+  q8_0), checked by a digest over the tensor table before anything is
+  allocated, and only for the base file named by `base_sha256`.
+- Ordinary runs never look at the sidecar: their graphs are the same with one
+  attached.
+- Conditioned encoder graphs drop the subsampler's last frame when it lies past
+  the audio (`V = ceil((samples / 160) / 8)`). Every later layer masks that
+  frame, so valid frames are unchanged.
+- The enrollment vector is the VAD-weighted mean of encoder block 0, less the
+  training mean, unit length, rounded through f16 as in the training cache.
+- Tests: `tests/cohere_v2_ts_sidecar_unit.cpp` (contract, no model) and
+  `tests/cohere_v2_ts_e2e.cpp` (real model, `TRANSCRIBE_COHERE_V2_GGUF` and
+  `TRANSCRIBE_COHERE_V2_TS_GGUF`).

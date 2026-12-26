@@ -12,12 +12,15 @@
 // come out, of which T_valid = subsample(L) = ceil(L / 8) are valid. When
 // T_full > T_valid the last frame is a padding frame: masked as an attention
 // key in every block and zeroed before the depthwise conv; it still flows
-// through everything else and appears in the dumps (T_full rows).
+// through everything else and appears in the dumps (T_full rows). Target-
+// speaker runs drop that frame after the subsampler (T_full = T_valid).
 
 #pragma once
 
 #include "cohere_v2.h"
+#include "ts_adapter.h"
 
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -34,24 +37,31 @@ int subsample_stage(int l, const HParams & hp);
 int subsample_length(int l, const HParams & hp);
 
 struct EncoderConfig {
-    int       n_mel_frames = 0;      // T_mel
-    int       n_mel_valid  = 0;      // L
-    int       n_rows       = 1;      // G: speaker rows encoded from this one mel
-    bool      heads        = false;  // CTC + boundary heads
-    DumpLevel dump_level   = DumpLevel::None;
-    bool      long_form    = false;  // long-form dump set (enc.final, ctc.logits, wbh.logits)
+    int               n_mel_frames = 0;      // T_mel
+    int               n_mel_valid  = 0;      // L
+    int               n_rows       = 1;      // G: speaker rows encoded from this one mel
+    bool              heads        = false;  // CTC + boundary heads
+    DumpLevel         dump_level   = DumpLevel::None;
+    bool              long_form    = false;  // long-form dump set (enc.final, ctc.logits, wbh.logits)
     // Primary backend kind, for the few ops whose fastest ggml form differs
     // by backend (see encoder.cpp). The CPU graph is the reference-dtype
     // parity path; GPU-only forms never run on CPU.
-    bool      gpu          = false;
-    bool      metal        = false;
+    bool              gpu          = false;
+    bool              metal        = false;
     // Pre-encode depthwise convs as ggml's direct op: on GPUs, and on the CPU
     // for quantized files only (BF16 / F16 / F32 keep the im2col form there).
-    bool      dw_direct    = false;
+    bool              dw_direct    = false;
     // Fused ggml_flash_attn_ext self-attention when supported by the primary
     // backend (e.g. nano hd=96 on Metal; 2B hd=160 lacks a Metal FA kernel and
     // stays on GPU mul_mat). CPU keeps the manual F32 parity path by default.
-    bool      use_flash    = false;
+    bool              use_flash    = false;
+    // Target-speaker sidecar (ts_adapter.h): the blocks run on the T_valid
+    // frames only, with the adapter's pieces around them and its readouts at
+    // the end. Null for every stock run, whose graph then holds nothing of it.
+    const TsAdapter * ts           = nullptr;
+    // Stop after block 0 (the enrollment vector): EncoderGraph::block0 is the
+    // only output. The T_valid frames only, no adapter.
+    bool              block0_only  = false;
 };
 
 struct EncoderGraph {
@@ -73,6 +83,9 @@ struct EncoderGraph {
     ggml_tensor * enc_dec_out = nullptr;  // [D, T_full, G]
     ggml_tensor * ctc_logits  = nullptr;  // [n_classes, T_full, G] (heads)
     ggml_tensor * wbh_logits  = nullptr;  // [2, L, G] (heads)
+    ggml_tensor * block0      = nullptr;  // [d, T_valid] (block0_only)
+
+    std::unique_ptr<TsGraph> ts;          // the sidecar's inputs and readouts (cfg.ts)
 
     int T_full  = 0;
     int T_valid = 0;

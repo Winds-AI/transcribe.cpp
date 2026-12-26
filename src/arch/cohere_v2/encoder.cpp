@@ -273,6 +273,10 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
     if (bd.keep(DumpLevel::Light)) {
         bd.dump(x, "enc.pre_encode.out");
     }
+    if ((cfg.ts != nullptr || cfg.block0_only) && t_valid < t_full) {
+        x      = ggml_view_2d(ctx, x, d, t_valid, x->nb[1], 0);
+        t_full = t_valid;
+    }
 
     eg.T_full   = t_full;
     eg.T_valid  = t_valid;
@@ -281,6 +285,16 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
     // broadcast over the rows.
     if (G > 1) {
         x = ggml_repeat_4d(ctx, x, d, T, G, 1);  // [d, T, G]
+    }
+    if (cfg.ts != nullptr) {
+        TsGraph::Keep keep;
+        if (bd.keep(DumpLevel::Full)) {
+            keep = [&bd](ggml_tensor * t, const std::string & name) {
+                bd.dump(t, name);
+            };
+        }
+        eg.ts = std::make_unique<TsGraph>(ctx, *cfg.ts, G, T, keep);
+        x     = eg.ts->after_subsampling(x);
     }
 
     // ---- Masks and RoPE inputs (M CohereAsrV2Encoder.forward) ----
@@ -331,6 +345,9 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
         char             pfx[48];
         std::snprintf(pfx, sizeof(pfx), "enc.block.%d", il);
         const std::string P(pfx);
+        if (eg.ts != nullptr) {
+            x = eg.ts->before_block(il, x);
+        }
 
         // x += 0.5 * FFN1(RMSNorm(x))   (M CohereAsrV2EncoderBlock.forward)
         {
@@ -447,6 +464,15 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
         if (bd.keep(DumpLevel::Full) || (bd.keep(DumpLevel::Light) && detail[il])) {
             bd.dump(x, P + ".out");
         }
+        if (cfg.block0_only) {
+            eg.block0 = x;
+            ggml_set_output(eg.block0);
+            ggml_build_forward_expand(eg.graph, eg.block0);
+            return eg;
+        }
+        if (eg.ts != nullptr) {
+            x = eg.ts->after_block(il, x);
+        }
         if (il == hp.ctc_layer) {
             ctc_src = x;
         }
@@ -467,6 +493,10 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
     }
     ggml_set_output(eg.enc_dec_out);
     ggml_build_forward_expand(eg.graph, eg.enc_dec_out);
+    if (eg.ts != nullptr) {
+        eg.ts->readouts(fin);
+        ggml_build_forward_expand(eg.graph, eg.ts->delta);
+    }
 
     if (cfg.heads) {
         const bool lf_dump = cfg.long_form && cfg.dump_level != DumpLevel::None;

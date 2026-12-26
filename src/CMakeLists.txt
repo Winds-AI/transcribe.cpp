@@ -63,6 +63,8 @@ add_library(transcribe
     arch/cohere_v2/longform.cpp
     arch/cohere_v2/text.cpp
     arch/cohere_v2/align.cpp
+    arch/cohere_v2/ts_sidecar.cpp
+    arch/cohere_v2/ts_adapter.cpp
     arch/canary/model.cpp
     arch/canary/capabilities.cpp
     arch/canary/weights.cpp

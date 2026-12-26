@@ -83,7 +83,8 @@ pub use transcribe_cpp_types::{
     Nemotron3DiarDiarizeOptions, Nemotron3DiarPreset, ParakeetBufferedStreamOptions,
     ParakeetStreamOptions, ParakeetVocabularyOptions, Pnc, Role, Roles, RunExtension, RunOptions,
     Segment, SessionLimits, SessionOptions, SortformerDiarizeOptions, SortformerPreset,
-    SpeakerSegment, StreamExtension, StreamOptions, StreamState, StreamText, StreamUpdate, Task,
+    SpeakerSegment, StreamExtension, StreamOptions, StreamState, StreamText, StreamUpdate,
+    TargetSpeaker, TargetSpeakerInfo, TargetSpeakerOptions, TargetSpeakerResult, Task,
     TimestampKind, Timings, Token, Transcript, TranscriptStyle, TurnInfo, TurnOptions, TurnResult,
     TurnSessionOptions, VadInfo, VadOptions, VadResult, VadSegment, VadSessionOptions,
     VoxtralRealtimeStreamOptions, WhisperRunOptions, Word,
@@ -99,7 +100,7 @@ pub use error::{Error, Result};
 pub use langid::LangIdSession;
 pub use logging::{disable_logging, init_logging};
 pub use model::{Model, ModelOptions};
-pub use session::{Session, Stream};
+pub use session::{target_speaker_frames, Session, Stream};
 pub use turn::TurnSession;
 pub use types::AbiStruct;
 pub use vad::VadSession;

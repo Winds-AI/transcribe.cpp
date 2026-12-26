@@ -23,8 +23,8 @@ use std::sync::{Arc, Mutex};
 use transcribe_cpp_sys as sys;
 use transcribe_cpp_types::{
     AllowedLanguages, Backend, Capabilities, DiarizeInfo, DiarizeSessionOptions, ExtSlot, Feature,
-    LangIdInfo, LangIdSessionOptions, Roles, SessionOptions, TimestampKind, TurnInfo,
-    TurnSessionOptions, VadInfo, VadSessionOptions,
+    LangIdInfo, LangIdSessionOptions, Roles, SessionOptions, TargetSpeakerInfo, TimestampKind,
+    TurnInfo, TurnSessionOptions, VadInfo, VadSessionOptions,
 };
 
 use crate::backend::Device;
@@ -311,6 +311,60 @@ impl Model {
         info.has_speech = raw.has_speech;
         info.threshold = raw.threshold;
         Ok(info)
+    }
+
+    /// Attach a target-speaker sidecar to a cohere-transcribe-2.0-nano model,
+    /// replacing an attached one: [`Session::run_target_speakers`] then
+    /// transcribes one recording once per speaker. Ordinary runs do not change.
+    ///
+    /// The file is checked in full first; on an error the model keeps what it
+    /// had. `base_sha256` is the model file's SHA-256 when the caller has
+    /// already verified it; with `None` the library hashes the file once per
+    /// model. Waits for a run in flight.
+    pub fn attach_target_speaker(
+        &self,
+        sidecar: impl AsRef<Path>,
+        base_sha256: Option<&str>,
+    ) -> Result<()> {
+        let path = sidecar.as_ref();
+        let c_path = CString::new(path_bytes(path)?)?;
+        let sha = base_sha256.map(CString::new).transpose()?;
+        let mut params: sys::transcribe_cohere_v2_ts_attach_params = unsafe { std::mem::zeroed() };
+        unsafe { sys::transcribe_cohere_v2_ts_attach_params_init(&mut params) };
+        params.base_sha256 = sha.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        let status = self.inner.with_compute(None, |_| unsafe {
+            sys::transcribe_cohere_v2_ts_attach(self.inner.ptr, c_path.as_ptr(), &params)
+        })?;
+        check(status, &format!("attach {}", path.display()))
+    }
+
+    /// Drop the target-speaker sidecar, if any.
+    pub fn detach_target_speaker(&self) -> Result<()> {
+        let status = self.inner.with_compute(None, |_| unsafe {
+            sys::transcribe_cohere_v2_ts_detach(self.inner.ptr)
+        })?;
+        check(status, "target-speaker sidecar")
+    }
+
+    /// The attached target-speaker sidecar; `None` without one. An error for a
+    /// model of another family.
+    pub fn target_speaker_info(&self) -> Result<Option<TargetSpeakerInfo>> {
+        let mut raw: sys::transcribe_cohere_v2_ts_info = unsafe { std::mem::zeroed() };
+        unsafe { sys::transcribe_cohere_v2_ts_info_init(&mut raw) };
+        // The strings live until the next attach or detach, which take the
+        // same lock: copy them inside it.
+        self.inner.with_compute(None, |_| {
+            let status = unsafe { sys::transcribe_cohere_v2_ts_get_info(self.inner.ptr, &mut raw) };
+            check(status, "target-speaker sidecar")?;
+            Ok(raw.attached.then(|| {
+                let mut info = TargetSpeakerInfo::default();
+                info.variant = owned_str(raw.variant);
+                info.profile = owned_str(raw.profile);
+                info.weights_source = owned_str(raw.weights_source);
+                info.step = raw.step;
+                info
+            }))
+        })?
     }
 
     /// The roles (kinds of work) this model serves.

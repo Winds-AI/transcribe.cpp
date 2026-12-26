@@ -23,7 +23,8 @@ bool KvCache::init(ggml_backend_t  backend,
                    int             n_ctx_,
                    int             T_,
                    ggml_type       type_,
-                   bool            flash_layout_) {
+                   bool            flash_layout_,
+                   bool            null_slot_) {
     free();
     ggml_init_params ip{};
     ip.mem_size   = 8 * ggml_tensor_overhead() + 256;
@@ -35,12 +36,17 @@ bool KvCache::init(ggml_backend_t  backend,
     }
     const int64_t hd = hp.dec_head_dim;
     const int64_t L  = hp.dec_n_layers;
+    const int64_t S  = T_ + (null_slot_ ? 1 : 0);
     self_k           = ggml_new_tensor_4d(ctx, type_, hd, n_ctx_, hp.dec_n_kv_heads, L);
     self_v           = flash_layout_ ? ggml_new_tensor_4d(ctx, type_, hd, n_ctx_, hp.dec_n_kv_heads, L) :
                                        ggml_new_tensor_4d(ctx, type_, n_ctx_, hd, hp.dec_n_kv_heads, L);
-    cross_k          = ggml_new_tensor_4d(ctx, type_, hd, T_, hp.dec_n_heads, L);
-    cross_v          = flash_layout_ ? ggml_new_tensor_4d(ctx, type_, hd, T_, hp.dec_n_heads, L) :
-                                       ggml_new_tensor_4d(ctx, type_, T_, hd, hp.dec_n_heads, L);
+    cross_k          = ggml_new_tensor_4d(ctx, type_, hd, S, hp.dec_n_heads, L);
+    cross_v          = flash_layout_ ? ggml_new_tensor_4d(ctx, type_, hd, S, hp.dec_n_heads, L) :
+                                       ggml_new_tensor_4d(ctx, type_, S, hd, hp.dec_n_heads, L);
+    if (null_slot_) {
+        cross_bias = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, 1, hp.dec_n_heads, L);
+        ggml_set_name(cross_bias, "dec.cache.cross_bias");
+    }
     ggml_set_name(self_k, "dec.cache.self_k");
     ggml_set_name(self_v, "dec.cache.self_v");
     ggml_set_name(cross_k, "dec.cache.cross_k");
@@ -56,6 +62,7 @@ bool KvCache::init(ggml_backend_t  backend,
     T            = T_;
     type         = type_;
     flash_layout = flash_layout_;
+    null_slot    = null_slot_;
     return true;
 }
 
@@ -68,8 +75,8 @@ void KvCache::free() {
         ggml_free(ctx);
         ctx = nullptr;
     }
-    self_k = self_v = cross_k = cross_v = nullptr;
-    flash_layout                        = false;
+    self_k = self_v = cross_k = cross_v = cross_bias = nullptr;
+    flash_layout = null_slot = false;
     n_ctx = T = 0;
 }
 
@@ -91,7 +98,11 @@ ggml_tensor * rope(ggml_context * ctx, ggml_tensor * x, ggml_tensor * cos3, ggml
 
 }  // namespace
 
-CrossKvGraph build_cross_kv_graph(ggml_context * ctx, const Weights & w, const HParams & hp, KvCache & cache) {
+CrossKvGraph build_cross_kv_graph(ggml_context *    ctx,
+                                  const Weights &   w,
+                                  const HParams &   hp,
+                                  KvCache &         cache,
+                                  const TsAdapter * ts) {
     CrossKvGraph cg;
     cg.graph     = ggml_new_graph_custom(ctx, 1024, false);
     const int T  = cache.T;
@@ -118,6 +129,21 @@ CrossKvGraph build_cross_kv_graph(ggml_context * ctx, const Weights & w, const H
             ggml_tensor * vdst = ggml_view_3d(ctx, cache.cross_v, T, hd, H, cache.cross_v->nb[1], cache.cross_v->nb[2],
                                               static_cast<size_t>(l) * cache.cross_v->nb[3]);
             ggml_build_forward_expand(cg.graph, ggml_cpy(ctx, ggml_permute(ctx, v, 1, 2, 0, 3), vdst));
+        }
+        if (cache.null_slot) {
+            // The learned key and value go in as they are: no norm, no RoPE.
+            const size_t  at = static_cast<size_t>(T);
+            ggml_tensor * nk = ggml_view_3d(ctx, cache.cross_k, hd, 1, H, cache.cross_k->nb[1], cache.cross_k->nb[2],
+                                            static_cast<size_t>(l) * cache.cross_k->nb[3] + at * cache.cross_k->nb[1]);
+            ggml_tensor * nv =
+                cache.flash_layout ?
+                    ggml_view_3d(ctx, cache.cross_v, hd, 1, H, cache.cross_v->nb[1], cache.cross_v->nb[2],
+                                 static_cast<size_t>(l) * cache.cross_v->nb[3] + at * cache.cross_v->nb[1]) :
+                    ggml_view_3d(ctx, cache.cross_v, 1, hd, H, cache.cross_v->nb[1], cache.cross_v->nb[2],
+                                 static_cast<size_t>(l) * cache.cross_v->nb[3] + at * cache.cross_v->nb[0]);
+            ggml_tensor * v_src = cache.flash_layout ? ts->null_v[l] : ggml_permute(ctx, ts->null_v[l], 1, 0, 2, 3);
+            ggml_build_forward_expand(cg.graph, ggml_cpy(ctx, ts->null_k[l], nk));
+            ggml_build_forward_expand(cg.graph, ggml_cpy(ctx, v_src, nv));
         }
     }
     return cg;
@@ -329,7 +355,7 @@ DecodeGraph build_decode_graph(ggml_context *                 ctx,
             outs.reserve(B);
             for (int s = 0; s < B; ++s) {
                 KvCache &     c  = *streams[s].cache;
-                const int     T  = c.T;
+                const int     T  = c.cross_slots();
                 ggml_tensor * Kc = ggml_view_3d(ctx, c.cross_k, hd, T, H, c.cross_k->nb[1], c.cross_k->nb[2],
                                                 static_cast<size_t>(l) * c.cross_k->nb[3]);
                 ggml_tensor * qs = ggml_view_3d(ctx, q, hd, H, n, q->nb[1], q->nb[2], s * n * q->nb[2]);
@@ -345,9 +371,26 @@ DecodeGraph build_decode_graph(ggml_context *                 ctx,
                 } else {
                     ggml_tensor * Vc = ggml_view_3d(ctx, c.cross_v, T, hd, H, c.cross_v->nb[1], c.cross_v->nb[2],
                                                     static_cast<size_t>(l) * c.cross_v->nb[3]);
-                    ggml_tensor * kq = ggml_mul_mat(ctx, Kc, Q);                        // [T, n, H]
-                    kq               = ggml_soft_max_ext(ctx, kq, nullptr, kq_scale, 0.0f);
-                    o                = ggml_mul_mat(ctx, Vc, kq);                       // [hd, n, H]
+                    ggml_tensor * kq = ggml_mul_mat(ctx, Kc, Q);  // [T, n, H]
+                    if (c.null_slot) {
+                        // Scaled scores plus the null bias (not scaled), f32.
+                        ggml_prec_set_acc(kq, GGML_PREC_F32);
+                        ggml_tensor * bias =
+                            ggml_view_3d(ctx, c.cross_bias, T, 1, H, c.cross_bias->nb[1], c.cross_bias->nb[2],
+                                         static_cast<size_t>(l) * c.cross_bias->nb[3]);
+                        kq = ggml_add(ctx, ggml_scale(ctx, kq, kq_scale), bias);
+                        if (opt.cross_scores) {
+                            ggml_set_output(kq);
+                            dg.cross_scores.push_back(kq);
+                            if (opt.dumps_decoder) {
+                                keep(kq, "dec.block." + std::to_string(l) + ".cross.scores.row" + std::to_string(s));
+                            }
+                        }
+                        kq = ggml_soft_max(ctx, kq);
+                    } else {
+                        kq = ggml_soft_max_ext(ctx, kq, nullptr, kq_scale, 0.0f);
+                    }
+                    o = ggml_mul_mat(ctx, Vc, kq);                                      // [hd, n, H]
                     o = n == 1 ? o : ggml_cont(ctx, ggml_permute(ctx, o, 0, 2, 1, 3));  // see self-attention
                 }
                 outs.push_back(ggml_reshape_2d(ctx, o, static_cast<int64_t>(H) * hd, n));
