@@ -74,6 +74,7 @@ impl FromRaw<&sys::transcribe_word> for Word {
             first_token: raw.first_token,
             n_tokens: raw.n_tokens,
             text: owned_str(raw.text),
+            align_p: raw.align_p,
         }
     }
 }
@@ -88,6 +89,8 @@ impl FromRaw<&sys::transcribe_token> for Token {
             seg_index: raw.seg_index,
             word_index: raw.word_index,
             text: owned_str(raw.text),
+            entropy: raw.entropy,
+            margin: raw.margin,
         }
     }
 }

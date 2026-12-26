@@ -100,6 +100,15 @@ pub struct Word {
     pub first_token: i32,
     pub n_tokens: i32,
     pub text: String,
+    /// How well the audio supports the word, judged apart from the decoder: the
+    /// mean CTC probability of its labels, each against blank, over their
+    /// forced-alignment frames. In `[0, 1]`; NaN when the family has no such
+    /// head.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default = "nan", deserialize_with = "nan_from_null")
+    )]
+    pub align_p: f32,
 }
 
 /// One token row. `p` is a per-token confidence hint (NaN when the family
@@ -122,6 +131,20 @@ pub struct Token {
     pub seg_index: i32,
     pub word_index: i32,
     pub text: String,
+    /// Shannon entropy, in nats, of the distribution the token was picked from
+    /// (0 = certain). NaN when the family does not report it.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default = "nan", deserialize_with = "nan_from_null")
+    )]
+    pub entropy: f32,
+    /// The token's logit minus the best other token's (top-1 minus top-2 for
+    /// greedy decoding). NaN when the family does not report it.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default = "nan", deserialize_with = "nan_from_null")
+    )]
+    pub margin: f32,
 }
 
 /// Per-run stage timings, in milliseconds. Zero means "unknown / not measured".

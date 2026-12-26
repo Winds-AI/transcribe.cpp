@@ -2769,6 +2769,11 @@ struct transcribe_word {
     int          first_token;
     int          n_tokens;
     const char * text; /* session-owned; see lifetime note above */
+    /* How well the audio supports the word, judged apart from the decoder that
+     * wrote it: the mean probability a CTC head gives the word's labels, each
+     * against blank, over the frames forced alignment assigns them. In [0, 1];
+     * NaN when the family has no such head. A hint, not calibrated. */
+    float        align_p;
 };
 
 TRANSCRIBE_API void transcribe_word_init(struct transcribe_word * out);
@@ -2781,7 +2786,15 @@ TRANSCRIBE_API void transcribe_word_init(struct transcribe_word * out);
  * for CTC) and callers should treat it as a confidence hint, not a
  * calibrated probability.
  *
- * On out-of-range index `p` follows the zero-init rule (0.0f, not
+ * entropy and margin describe the whole distribution the token was picked
+ * from, over the decoder's full vocabulary, or are NaN when the family does
+ * not report them:
+ *   entropy: Shannon entropy of the softmax, in nats. 0 = certain,
+ *            ln(vocabulary size) = no preference at all.
+ *   margin:  the token's logit minus the best other token's (top-1 minus
+ *            top-2 for greedy decoding). Small = a close second.
+ *
+ * On out-of-range index all three follow the zero-init rule (0.0f, not
  * NaN); inspect `text != NULL` to distinguish a present row.
  */
 struct transcribe_token {
@@ -2793,6 +2806,8 @@ struct transcribe_token {
     int          seg_index;
     int          word_index;
     const char * text; /* session-owned; see lifetime note above */
+    float        entropy;
+    float        margin;
 };
 
 TRANSCRIBE_API void transcribe_token_init(struct transcribe_token * out);

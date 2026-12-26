@@ -2111,6 +2111,7 @@ extern "C" transcribe_status transcribe_get_word(const struct transcribe_session
     staged.first_token = w.first_token;
     staged.n_tokens    = w.n_tokens;
     staged.text        = w.text.c_str();
+    staged.align_p     = w.align_p;
     copy_out_prefix(out, &staged, caller_size, sizeof(staged));
     return TRANSCRIBE_OK;
 }
@@ -2141,6 +2142,8 @@ extern "C" transcribe_status transcribe_get_token(const struct transcribe_sessio
     staged.seg_index   = t.seg_index;
     staged.word_index  = t.word_index;
     staged.text        = t.text.c_str();
+    staged.entropy     = t.entropy;
+    staged.margin      = t.margin;
     copy_out_prefix(out, &staged, caller_size, sizeof(staged));
     return TRANSCRIBE_OK;
 }
@@ -2359,6 +2362,7 @@ extern "C" transcribe_status transcribe_batch_get_word(const struct transcribe_s
     staged.first_token = w.first_token;
     staged.n_tokens    = w.n_tokens;
     staged.text        = w.text.c_str();
+    staged.align_p     = w.align_p;
     copy_out_prefix(out, &staged, caller_size, sizeof(staged));
     return TRANSCRIBE_OK;
 }
@@ -2391,6 +2395,8 @@ extern "C" transcribe_status transcribe_batch_get_token(const struct transcribe_
     staged.seg_index   = t.seg_index;
     staged.word_index  = t.word_index;
     staged.text        = t.text.c_str();
+    staged.entropy     = t.entropy;
+    staged.margin      = t.margin;
     copy_out_prefix(out, &staged, caller_size, sizeof(staged));
     return TRANSCRIBE_OK;
 }

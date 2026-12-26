@@ -80,6 +80,8 @@ struct transcribe_session : transcribe::SessionCore {
         int64_t     t1_ms      = 0;
         int         seg_index  = 0;
         int         word_index = -1;
+        float       entropy    = NAN;
+        float       margin     = NAN;
     };
 
     struct WordEntry {
@@ -89,6 +91,7 @@ struct transcribe_session : transcribe::SessionCore {
         int         seg_index   = 0;
         int         first_token = 0;
         int         n_tokens    = 0;
+        float       align_p     = NAN;
     };
 
     struct SegmentEntry {

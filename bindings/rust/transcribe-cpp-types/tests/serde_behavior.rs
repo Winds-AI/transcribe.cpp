@@ -8,7 +8,7 @@
 
 use transcribe_cpp_types::{
     ErrorKind, ErrorReport, LangIdResult, RunOptions, SpeakerSegment, Token, Transcript,
-    TurnOptions, VadOptions,
+    TurnOptions, VadOptions, Word,
 };
 
 #[test]
@@ -39,7 +39,9 @@ fn missing_fields_take_defaults() {
     let run: RunOptions = serde_json::from_str(r#"{"language":"fr"}"#).unwrap();
     assert_eq!(run.spec_k_drafts, -1);
     let token: Token = serde_json::from_str(r#"{"id":5}"#).unwrap();
-    assert!(token.p.is_nan());
+    assert!(token.p.is_nan() && token.entropy.is_nan() && token.margin.is_nan());
+    let word: Word = serde_json::from_str(r#"{"text":"hi"}"#).unwrap();
+    assert!(word.align_p.is_nan());
     let langid: LangIdResult = serde_json::from_str(r#"{"allowed_mass":0.5}"#).unwrap();
     assert!(langid.candidates.is_empty());
     let vad: VadOptions = serde_json::from_str(r#"{"threshold":0.6}"#).unwrap();
