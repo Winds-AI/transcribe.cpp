@@ -339,11 +339,6 @@ ggml_tensor * build_pre_block(ggml_context * ctx, ggml_tensor * x, const Parakee
 }
 
 // ----- Target-speaker conditioning -----
-// x ne=[d, T, G]; mask m ne=[1, T, G, 4] (silence, target, other, overlap).
-ggml_tensor * ts_mask_part(ggml_context * ctx, ggml_tensor * m, int s) {
-    return ggml_view_3d(ctx, m, m->ne[0], m->ne[1], m->ne[2], m->nb[1], m->nb[2], s * m->nb[3]);
-}
-
 // sum_s m_s * (x * w_s + b_s)  =  x * (w * m) + b * m, with w, b ne=[4, d]
 ggml_tensor * ts_fddt(ggml_context * ctx, ggml_tensor * x, ggml_tensor * m4, const ParakeetTargetSpeaker::Fddt & f) {
     ggml_tensor * w = ggml_mul_mat(ctx, f.w, m4);
@@ -357,28 +352,32 @@ ggml_tensor * ts_norm(ggml_context * ctx, ggml_tensor * x, ggml_tensor * w, ggml
 
 ggml_tensor * ts_cross(ggml_context * ctx, ggml_tensor * x, const ParakeetTargetSpeaker::Cross & c, int n_head) {
     const int64_t d = x->ne[0], T = x->ne[1], G = x->ne[2], hd = d / n_head;
-    ggml_tensor * n     = ggml_cont(ctx, ggml_permute(ctx, ts_norm(ctx, x, c.norm_w, c.norm_b), 0, 2, 1, 3));  // [d, G, T]
+    ggml_tensor * n = ggml_cont(ctx, ggml_permute(ctx, ts_norm(ctx, x, c.norm_w, c.norm_b), 0, 2, 1, 3));  // [d, G, T]
     auto          split = [&](ggml_tensor * w, ggml_tensor * b) {
         ggml_tensor * y = ggml_add(ctx, ggml_mul_mat(ctx, w, n), b);
-        return ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, y, hd, n_head, G, T), 0, 2, 1, 3));  // [hd, G, H, T]
+        return ggml_cont(ctx,
+                         ggml_permute(ctx, ggml_reshape_4d(ctx, y, hd, n_head, G, T), 0, 2, 1, 3));  // [hd, G, H, T]
     };
     ggml_tensor * q = split(c.q_w, c.q_b);
     ggml_tensor * k = split(c.k_w, c.k_b);
     ggml_tensor * v = split(c.v_w, c.v_b);
-    ggml_tensor * a = ggml_soft_max(ctx, ggml_scale(ctx, ggml_mul_mat(ctx, k, q), 1.0f / std::sqrt((float) hd)));  // [G, G, H, T]
-    ggml_tensor * y = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, v)), a);                               // [hd, G, H, T]
-    y = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_permute(ctx, y, 0, 2, 1, 3)), d, G, T);
-    y = ggml_add(ctx, ggml_mul_mat(ctx, c.o_w, y), c.o_b);
-    y = ggml_cont(ctx, ggml_permute(ctx, y, 0, 2, 1, 3));  // [d, T, G]
+    ggml_tensor * a =
+        ggml_soft_max(ctx, ggml_scale(ctx, ggml_mul_mat(ctx, k, q), 1.0f / std::sqrt((float) hd)));  // [G, G, H, T]
+    ggml_tensor * y = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, v)), a);                  // [hd, G, H, T]
+    y               = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_permute(ctx, y, 0, 2, 1, 3)), d, G, T);
+    y               = ggml_add(ctx, ggml_mul_mat(ctx, c.o_w, y), c.o_b);
+    y               = ggml_cont(ctx, ggml_permute(ctx, y, 0, 2, 1, 3));  // [d, T, G]
     return ggml_add(ctx, x, ggml_mul(ctx, y, ggml_tanh(ctx, c.gate)));
 }
 
 // activity a ne=[1, T, G] in [0, 1] -> STNO ne=[4, T, G]
 ggml_tensor * ts_stno(ggml_context * ctx, ggml_tensor * a) {
     const int64_t T = a->ne[1], G = a->ne[2];
-    ggml_tensor * na = ggml_scale_bias(ctx, a, -1.0f, 1.0f);
+    ggml_tensor * na     = ggml_scale_bias(ctx, a, -1.0f, 1.0f);
     ggml_tensor * others = nullptr;  // prod over the other rows of (1 - a)
-    auto row = [&](int64_t g) { return ggml_view_3d(ctx, na, 1, T, 1, na->nb[1], na->nb[2], g * na->nb[2]); };
+    auto          row    = [&](int64_t g) {
+        return ggml_view_3d(ctx, na, 1, T, 1, na->nb[1], na->nb[2], g * na->nb[2]);
+    };
     for (int64_t i = 0; i < G; ++i) {
         ggml_tensor * p = nullptr;
         for (int64_t j = 0; j < G; ++j) {
@@ -395,7 +394,10 @@ ggml_tensor * ts_stno(ggml_context * ctx, ggml_tensor * a) {
     return ggml_concat(ctx, ggml_concat(ctx, sil, tgt, 0), ggml_concat(ctx, non, ovl, 0), 0);
 }
 
-ggml_tensor * ts_refine(ggml_context * ctx, ggml_tensor * x, ggml_tensor * m4, const ParakeetTargetSpeaker::Refine & r) {
+ggml_tensor * ts_refine(ggml_context *                        ctx,
+                        ggml_tensor *                         x,
+                        ggml_tensor *                         m4,
+                        const ParakeetTargetSpeaker::Refine & r) {
     ggml_tensor * h = ts_norm(ctx, x, r.norm_w, r.norm_b);
     ggml_tensor * a = ggml_sigmoid(ctx, ggml_add(ctx, ggml_mul_mat(ctx, r.act_w, h), r.act_b));  // [1, T, G]
     ggml_tensor * g = ggml_sigmoid(ctx, r.gate);

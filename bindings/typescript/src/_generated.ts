@@ -11,7 +11,7 @@
 // Stable digest of the ABI surface (structs, enums, macros, layout,
 // prototypes), computed by the Python oracle and pinned here so a header
 // ABI change turns this binding's drift check red for conscious review.
-export const PUBLIC_HEADER_HASH = "793c924b10ad1c29";
+export const PUBLIC_HEADER_HASH = "8e9d2525499971d2";
 
 // === enum constants ===
 export const TRANSCRIBE_OK = 0;
@@ -402,6 +402,7 @@ export const FUNCTION_SIGNATURES: Record<string, FnSig> = {
   'transcribe_nemotron3_diar_diarize_ext_init': { ret: 'void', args: ['struct transcribe_nemotron3_diar_diarize_ext *'] },
   'transcribe_open': { ret: 'transcribe_status', args: ['const char *', 'const struct transcribe_model_load_params *', 'const struct transcribe_session_params *', 'struct transcribe_session **'] },
   'transcribe_parakeet_buffered_stream_ext_init': { ret: 'void', args: ['struct transcribe_parakeet_buffered_stream_ext *'] },
+  'transcribe_parakeet_set_speaker_activity': { ret: 'transcribe_status', args: ['struct transcribe_session *', 'const float *', 'int', 'int'] },
   'transcribe_parakeet_stream_ext_init': { ret: 'void', args: ['struct transcribe_parakeet_stream_ext *'] },
   'transcribe_parakeet_vocabulary_ext_init': { ret: 'void', args: ['struct transcribe_parakeet_vocabulary_ext *'] },
   'transcribe_print_timings': { ret: 'void', args: ['const struct transcribe_session *'] },

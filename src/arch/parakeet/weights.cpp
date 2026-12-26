@@ -1142,7 +1142,7 @@ transcribe_status build_parakeet_weights(ggml_context *          ctx_meta,
     // ----- optional target-speaker conditioning -----
     if (ggml_get_tensor(ctx_meta, "enc.ts.fddt.0.weight") != nullptr) {
         const_cast<ParakeetHParams &>(hp).has_target_speaker = true;
-        auto & ts = weights.ts;
+        auto & ts                                            = weights.ts;
         ts.fddt.resize(hp.enc_n_layers);
         ts.cross.resize(hp.enc_n_layers);
         ts.refine.resize(hp.enc_n_layers);

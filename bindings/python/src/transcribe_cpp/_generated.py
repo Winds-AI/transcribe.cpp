@@ -13,7 +13,7 @@ import ctypes as _c
 # Stable digest of the ABI surface below (structs, enums, macros, layout,
 # prototypes). A native provider package echoes this back so the API
 # package can reject an ABI-mismatched provider before dlopen.
-PUBLIC_HEADER_HASH = "793c924b10ad1c29"
+PUBLIC_HEADER_HASH = "8e9d2525499971d2"
 
 # === enum constants ===
 TRANSCRIBE_OK = 0
@@ -588,6 +588,8 @@ def configure(lib):
     lib.transcribe_open.argtypes = [_c.c_char_p, _c.POINTER(transcribe_model_load_params), _c.POINTER(transcribe_session_params), _c.POINTER(_c.c_void_p)]
     lib.transcribe_parakeet_buffered_stream_ext_init.restype = None
     lib.transcribe_parakeet_buffered_stream_ext_init.argtypes = [_c.POINTER(transcribe_parakeet_buffered_stream_ext)]
+    lib.transcribe_parakeet_set_speaker_activity.restype = _c.c_int
+    lib.transcribe_parakeet_set_speaker_activity.argtypes = [_c.c_void_p, _c.POINTER(_c.c_float), _c.c_int, _c.c_int]
     lib.transcribe_parakeet_stream_ext_init.restype = None
     lib.transcribe_parakeet_stream_ext_init.argtypes = [_c.POINTER(transcribe_parakeet_stream_ext)]
     lib.transcribe_parakeet_vocabulary_ext_init.restype = None

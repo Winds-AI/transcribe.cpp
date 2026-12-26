@@ -18,6 +18,7 @@
 #include "gguf.h"
 #include "longform.h"
 #include "parakeet.h"
+#include "transcribe-api-guard.h"
 #include "transcribe-arch.h"
 #include "transcribe-backend.h"
 #include "transcribe-batch-util.h"
@@ -2409,10 +2410,16 @@ static transcribe_status run_batch_encode(ParakeetSession *                     
         });
 }
 
-transcribe_status set_speaker_activity(transcribe_session * session, const float * activity, int n_speakers, int n_frames) {
+transcribe_status set_speaker_activity(transcribe_session * session,
+                                       const float *        activity,
+                                       int                  n_speakers,
+                                       int                  n_frames) {
+    if (session == nullptr || session->model == nullptr || session->model->arch != &arch || activity == nullptr ||
+        n_speakers < 1 || n_frames < 1) {
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
     auto * pc = static_cast<ParakeetSession *>(session);
-    auto * pm = pc != nullptr ? static_cast<ParakeetModel *>(pc->model) : nullptr;
-    if (pm == nullptr || !pm->hparams.has_target_speaker || activity == nullptr || n_speakers < 1 || n_frames < 1) {
+    if (!static_cast<ParakeetModel *>(pc->model)->hparams.has_target_speaker) {
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
     pc->ts_activity.assign(activity, activity + static_cast<size_t>(n_speakers) * n_frames);
@@ -4515,5 +4522,7 @@ extern "C" TRANSCRIBE_API transcribe_status transcribe_parakeet_set_speaker_acti
                                                                                      const float *        activity,
                                                                                      int                  n_speakers,
                                                                                      int                  n_frames) {
-    return transcribe::parakeet::set_speaker_activity(session, activity, n_speakers, n_frames);
+    return transcribe::api_guard_status("transcribe_parakeet_set_speaker_activity", [&] {
+        return transcribe::parakeet::set_speaker_activity(session, activity, n_speakers, n_frames);
+    });
 }
