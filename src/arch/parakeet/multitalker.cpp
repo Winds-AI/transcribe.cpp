@@ -137,7 +137,9 @@ static transcribe_status run_streaming_passes(ParakeetSession *             pc,
 
     std::vector<Inst> inst(active.size());
 
-    auto swap_in = [&](Inst & I) {
+    // The cached streaming graph reads one speaker's cache tensors; it must not outlive that speaker's turn.
+    const Inst * graph_owner = nullptr;
+    auto         swap_in     = [&](Inst & I) {
         std::swap(pc->stream_caches, I.caches);
         std::swap(pc->stream_dec_state, I.dec);
         std::swap(pc->raw_tokens, I.raw);
@@ -283,10 +285,15 @@ static transcribe_status run_streaming_passes(ParakeetSession *             pc,
                 }
             }
 
+            if (graph_owner != &I) {
+                pc->stream_graph.reset();
+                graph_owner = &I;
+            }
             swap_in(I);
             if (!I.started) {
                 // (fields now live on pc after the swap)
                 if ((st = init_streaming_caches(pc, pm)) == TRANSCRIBE_OK) {
+                    zero_streaming_caches(pc);  // a fresh backend buffer is uninitialised
                     reset_streaming_decoder_state(pc, pm);
                     pc->stream_caches.att_context_left  = hp.enc_att_context_left;
                     pc->stream_caches.att_context_right = hp.enc_att_context_right;

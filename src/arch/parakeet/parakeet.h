@@ -558,6 +558,7 @@ transcribe_status build_result_from_raw_tokens(ParakeetSession *             pc,
 // multitalker streaming pass, which drives one cache/decoder-state
 // instance per speaker by swapping it into pc around each call.
 transcribe_status init_streaming_caches(ParakeetSession * pc, ParakeetModel * pm);
+void              zero_streaming_caches(ParakeetSession * pc);
 void              reset_streaming_decoder_state(ParakeetSession * pc, const ParakeetModel * pm);
 transcribe_status emit_streaming_chunk(ParakeetSession * pc,
                                        ParakeetModel *   pm,
