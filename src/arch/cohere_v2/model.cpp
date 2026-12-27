@@ -866,7 +866,8 @@ transcribe_status encode_piece(CohereV2Session *     s,
     const int D        = hp.dec_d_model;
     auto      read_row = [](ggml_tensor * t, int row, size_t n, std::vector<float> & to) {
         to.resize(n);
-        ggml_backend_tensor_get(t, to.data(), static_cast<size_t>(row) * t->nb[2], n * sizeof(float));
+        const size_t at = t->ne[2] > 1 ? static_cast<size_t>(row) * t->nb[2] : 0;  // one row may serve all
+        ggml_backend_tensor_get(t, to.data(), at, n * sizeof(float));
     };
     if (opt.block0_only) {
         read_row(eg.block0, 0, static_cast<size_t>(hp.enc_d_model) * out.T_valid, out.block0);
@@ -2067,8 +2068,11 @@ transcribe_status ts_attach(transcribe_model *                            model,
         std::lock_guard<std::mutex> lock(m->ts_mutex);
         m->ts_adapter.swap(ad);
     }
-    log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "%s: attached target-speaker sidecar %s (%s, %s weights, step %u)", kTag,
-            file.variant.c_str(), file.profile_name.c_str(), file.weights_source.c_str(), file.step);
+    log_msg(TRANSCRIBE_LOG_LEVEL_INFO,
+            "%s: attached target-speaker sidecar %s (%s, %s weights, step %u, fork layer %d%s%s)", kTag,
+            file.variant.c_str(), file.profile_name.c_str(), file.weights_source.c_str(), file.step,
+            file.layout.fork_layer, ts_ref_layers(file.layout).empty() ? "" : ", mask refiners",
+            file.layout.contrast ? ", negative enrollment" : "");
     return TRANSCRIBE_OK;
 }
 
@@ -2137,6 +2141,7 @@ transcribe_status ts_solo_embedding(transcribe_session * session, const float * 
 // the session's results, so a rejection leaves them alone.
 transcribe_status check_ts_request(const transcribe_cohere_v2_ts_params & p,
                                    const HParams &                        hp,
+                                   const TsAdapter &                      ad,
                                    std::vector<int32_t> &                 ids,
                                    std::unique_ptr<TsInputs> &            in) {
     auto bad = [](const char * why, transcribe_status st = TRANSCRIBE_ERR_INVALID_ARG) {
@@ -2198,14 +2203,23 @@ transcribe_status check_ts_request(const transcribe_cohere_v2_ts_params & p,
     if (p.query != nullptr) {
         std::copy(p.query, p.query + query.size(), query.begin());
     }
-    for (size_t g = 0; g < G; ++g) {
+    // Exactly zero, or unit length to within the f16 rounding.
+    auto unit_or_zero = [d](const float * v) {
         double sq = 0.0;
         for (size_t i = 0; i < d; ++i) {
-            sq += static_cast<double>(query[g * d + i]) * query[g * d + i];
+            sq += static_cast<double>(v[i]) * v[i];
         }
-        // Exactly zero, or unit length to within the f16 rounding.
-        if (!(sq == 0.0 || std::fabs(std::sqrt(sq) - 1.0) < 1e-2)) {
+        return sq == 0.0 || std::fabs(std::sqrt(sq) - 1.0) < 1e-2;
+    };
+    // Appended: an older caller's struct ends before it.
+    const float * neg =
+        p.struct_size >= TRANSCRIBE_FIELD_END(transcribe_cohere_v2_ts_params, neg_query) ? p.neg_query : nullptr;
+    for (size_t g = 0; g < G; ++g) {
+        if (!unit_or_zero(query.data() + g * d)) {
             return bad("each query must have unit length or be all zero");
+        }
+        if (neg != nullptr && !unit_or_zero(neg + g * d)) {
+            return bad("each neg_query must have unit length or be all zero");
         }
     }
     std::vector<float> a80;
@@ -2217,6 +2231,7 @@ transcribe_status check_ts_request(const transcribe_cohere_v2_ts_params & p,
         }
         a = a80.data();
     }
+    ts_apply_contrast(ad, p.n_rows, neg, query.data());
     in = std::make_unique<TsInputs>(p.n_rows, V, a, query.data());
     return TRANSCRIBE_OK;
 }
@@ -2245,7 +2260,7 @@ transcribe_status ts_run(transcribe_session * session, const transcribe_cohere_v
     }
     std::vector<int32_t>      ids;
     std::unique_ptr<TsInputs> in;
-    if (const auto st = check_ts_request(*params, m->hparams, ids, in); st != TRANSCRIBE_OK) {
+    if (const auto st = check_ts_request(*params, m->hparams, *ad, ids, in); st != TRANSCRIBE_OK) {
         return st;
     }
     transcribe::debug::init();
@@ -2451,6 +2466,8 @@ TRANSCRIBE_API transcribe_status transcribe_cohere_v2_ts_get_info(const transcri
             staged.variant        = ad->variant.c_str();
             staged.profile        = ad->profile.c_str();
             staged.weights_source = ad->weights_source.c_str();
+            staged.fork_layer     = static_cast<uint32_t>(ad->layout.fork_layer);
+            staged.neg_enroll     = ad->layout.contrast;
         }
         transcribe::copy_out_prefix(out, &staged, out->struct_size, sizeof(staged));
         return TRANSCRIBE_OK;

@@ -13,7 +13,7 @@ import ctypes as _c
 # Stable digest of the ABI surface below (structs, enums, macros, layout,
 # prototypes). A native provider package echoes this back so the API
 # package can reject an ABI-mismatched provider before dlopen.
-PUBLIC_HEADER_HASH = "add2a0613529367a"
+PUBLIC_HEADER_HASH = "17dca1f5ec7045fd"
 
 # === enum constants ===
 TRANSCRIBE_OK = 0
@@ -287,8 +287,8 @@ transcribe_word._fields_ = [("struct_size", _c.c_uint64), ("t0_ms", _c.c_int64),
 transcribe_token._fields_ = [("struct_size", _c.c_uint64), ("id", _c.c_int), ("p", _c.c_float), ("t0_ms", _c.c_int64), ("t1_ms", _c.c_int64), ("seg_index", _c.c_int), ("word_index", _c.c_int), ("text", _c.c_char_p), ("entropy", _c.c_float), ("margin", _c.c_float)]
 transcribe_speaker_segment._fields_ = [("struct_size", _c.c_uint64), ("t0_ms", _c.c_int64), ("t1_ms", _c.c_int64), ("speaker_id", _c.c_int32), ("p", _c.c_float)]
 transcribe_cohere_v2_ts_attach_params._fields_ = [("struct_size", _c.c_uint64), ("base_sha256", _c.c_char_p)]
-transcribe_cohere_v2_ts_info._fields_ = [("struct_size", _c.c_uint64), ("attached", _c.c_bool), ("step", _c.c_uint32), ("variant", _c.c_char_p), ("profile", _c.c_char_p), ("weights_source", _c.c_char_p)]
-transcribe_cohere_v2_ts_params._fields_ = [("struct_size", _c.c_uint64), ("pcm", _c.POINTER(_c.c_float)), ("n_samples", _c.c_int32), ("n_rows", _c.c_int32), ("start_sample", _c.c_int64), ("row_ids", _c.POINTER(_c.c_int32)), ("activity", _c.POINTER(_c.c_float)), ("n_activity_frames", _c.c_int32), ("activity_frame_ms", _c.c_int32), ("query", _c.POINTER(_c.c_float)), ("language", _c.c_char_p), ("timestamps", _c.c_int)]
+transcribe_cohere_v2_ts_info._fields_ = [("struct_size", _c.c_uint64), ("attached", _c.c_bool), ("step", _c.c_uint32), ("variant", _c.c_char_p), ("profile", _c.c_char_p), ("weights_source", _c.c_char_p), ("fork_layer", _c.c_uint32), ("neg_enroll", _c.c_bool)]
+transcribe_cohere_v2_ts_params._fields_ = [("struct_size", _c.c_uint64), ("pcm", _c.POINTER(_c.c_float)), ("n_samples", _c.c_int32), ("n_rows", _c.c_int32), ("start_sample", _c.c_int64), ("row_ids", _c.POINTER(_c.c_int32)), ("activity", _c.POINTER(_c.c_float)), ("n_activity_frames", _c.c_int32), ("activity_frame_ms", _c.c_int32), ("query", _c.POINTER(_c.c_float)), ("language", _c.c_char_p), ("timestamps", _c.c_int), ("neg_query", _c.POINTER(_c.c_float))]
 transcribe_cohere_v2_ts_row._fields_ = [("struct_size", _c.c_uint64), ("row_id", _c.c_int32), ("status", _c.c_int32), ("presence_prob", _c.c_float), ("null_logit_margin", _c.c_float), ("eos_hit", _c.c_bool), ("cap_hit", _c.c_bool), ("null_logit_margin_min", _c.c_float)]
 transcribe_diarize_info._fields_ = [("struct_size", _c.c_uint64), ("sample_rate", _c.c_int32), ("max_speakers", _c.c_int32), ("supports_streaming", _c.c_bool)]
 transcribe_diarize_session_params._fields_ = [("struct_size", _c.c_uint64), ("n_threads", _c.c_int32)]
@@ -376,8 +376,8 @@ STRUCT_LAYOUT = {
     'transcribe_token': {'size': 56, 'align': 8, 'offsets': {'struct_size': 0, 'id': 8, 'p': 12, 't0_ms': 16, 't1_ms': 24, 'seg_index': 32, 'word_index': 36, 'text': 40, 'entropy': 48, 'margin': 52}},
     'transcribe_speaker_segment': {'size': 32, 'align': 8, 'offsets': {'struct_size': 0, 't0_ms': 8, 't1_ms': 16, 'speaker_id': 24, 'p': 28}},
     'transcribe_cohere_v2_ts_attach_params': {'size': 16, 'align': 8, 'offsets': {'struct_size': 0, 'base_sha256': 8}},
-    'transcribe_cohere_v2_ts_info': {'size': 40, 'align': 8, 'offsets': {'struct_size': 0, 'attached': 8, 'step': 12, 'variant': 16, 'profile': 24, 'weights_source': 32}},
-    'transcribe_cohere_v2_ts_params': {'size': 80, 'align': 8, 'offsets': {'struct_size': 0, 'pcm': 8, 'n_samples': 16, 'n_rows': 20, 'start_sample': 24, 'row_ids': 32, 'activity': 40, 'n_activity_frames': 48, 'activity_frame_ms': 52, 'query': 56, 'language': 64, 'timestamps': 72}},
+    'transcribe_cohere_v2_ts_info': {'size': 48, 'align': 8, 'offsets': {'struct_size': 0, 'attached': 8, 'step': 12, 'variant': 16, 'profile': 24, 'weights_source': 32, 'fork_layer': 40, 'neg_enroll': 44}},
+    'transcribe_cohere_v2_ts_params': {'size': 88, 'align': 8, 'offsets': {'struct_size': 0, 'pcm': 8, 'n_samples': 16, 'n_rows': 20, 'start_sample': 24, 'row_ids': 32, 'activity': 40, 'n_activity_frames': 48, 'activity_frame_ms': 52, 'query': 56, 'language': 64, 'timestamps': 72, 'neg_query': 80}},
     'transcribe_cohere_v2_ts_row': {'size': 32, 'align': 8, 'offsets': {'struct_size': 0, 'row_id': 8, 'status': 12, 'presence_prob': 16, 'null_logit_margin': 20, 'eos_hit': 24, 'cap_hit': 25, 'null_logit_margin_min': 28}},
     'transcribe_diarize_info': {'size': 24, 'align': 8, 'offsets': {'struct_size': 0, 'sample_rate': 8, 'max_speakers': 12, 'supports_streaming': 16}},
     'transcribe_diarize_session_params': {'size': 16, 'align': 8, 'offsets': {'struct_size': 0, 'n_threads': 8}},

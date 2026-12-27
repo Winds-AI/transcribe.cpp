@@ -12,6 +12,9 @@
 // channels m = [(1-a)u, au, (1-a)(1-u), a(1-u)] (silence, target, non-target,
 // overlap; u = nobody else speaks) start from `a` and are refined on the way
 // up.
+//
+// Below the sidecar's fork layer there is one row, the audio, which no speaker
+// touches; TsGraph::at_fork makes the G rows out of it.
 
 #pragma once
 
@@ -62,7 +65,8 @@ struct TsAdapter {
         float  blend     = 0.0f;  // sigmoid(gate)
     };
 
-    TsKind      kind = TsKind::K;
+    TsLayout    layout     = TsKind::K;
+    float       neg_lambda = 0.0f;  // layout.contrast: share of the other speaker's vector to subtract
     std::string variant, profile, weights_source;
     uint32_t    step = 0;
 
@@ -70,7 +74,7 @@ struct TsAdapter {
     Linear             presence1, presence2, null_bias1, null_bias2;
     Kernel             kernel;     // K, V
 
-    // Per encoder layer, empty (null weights) where the variant has none.
+    // Per encoder layer, empty (null weights) where the layout has none.
     std::vector<ggml_tensor *> fddt;  // T, V: [4, 2 * 768], scale rows then shift rows
     std::vector<SoloInject>    solo;
     std::vector<CrossSpeaker>  cross;
@@ -118,6 +122,11 @@ ggml_tensor * ts_others_silent(ggml_context * ctx, ggml_tensor * not_a);
 // hears speech in.
 std::vector<float> ts_solo_weights(const float * pcm, size_t n_samples);
 
+// The enrollment the network sees: `query` less neg_lambda times `neg`, or zero
+// where `query` is. Both [G][768]; rows of zeros stand for "no such vector".
+// Without layout.contrast, or without `neg` (null), `query` stays as it is.
+void ts_apply_contrast(const TsAdapter & ad, int G, const float * neg, float * query);
+
 // The host-side inputs of one conditioned encoder run.
 struct TsInputs {
     int                G = 0;
@@ -129,7 +138,7 @@ struct TsInputs {
     std::vector<float> pool;      // [G][V]: weights summing to 1
     std::vector<float> stats;     // [G][4]: mean, max, share above 0.3, |query|
 
-    // activity [G][V] in [0, 1]; query [G][768].
+    // activity [G][V] in [0, 1]; query [G][768], after ts_apply_contrast.
     TsInputs(int G, int V, const float * activity, const float * query);
 };
 
@@ -144,7 +153,8 @@ struct TsGraph {
     TsGraph(ggml_context * ctx, const TsAdapter & ad, int G, int V, Keep keep);
 
     // x [768, V, G] throughout.
-    ggml_tensor * after_subsampling(ggml_tensor * x);
+    ggml_tensor * at_fork(ggml_tensor * x);  // G equal rows, before block fork_layer
+    // Around the blocks from fork_layer up.
     ggml_tensor * before_block(int il, ggml_tensor * x);
     ggml_tensor * after_block(int il, ggml_tensor * x);
     // From the final norm's output: presence logits [1, G] and null-bias
@@ -173,7 +183,7 @@ struct TsGraph {
     ggml_tensor *     in_stno_     = nullptr;
     ggml_tensor *     in_mask_     = nullptr;  // [25, V, G]
     ggml_tensor *     in_query_    = nullptr;  // [768, G]
-    ggml_tensor *     in_enrolled_ = nullptr;  // [1, 1, G]
+    ggml_tensor *     in_enrolled_ = nullptr;  // [1, 1, G], for the refiners
     ggml_tensor *     in_pool_     = nullptr;  // [V, 1, G]
     ggml_tensor *     in_stats_    = nullptr;  // [4, G]
 };

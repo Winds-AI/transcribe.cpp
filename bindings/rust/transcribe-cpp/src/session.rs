@@ -261,20 +261,30 @@ impl Session {
         if speakers.iter().any(|s| s.activity.len() != frames) {
             return invalid("every speaker's activity must have the same length");
         }
-        let query_len = |s: &TargetSpeaker| s.query.as_ref().map_or(TS_EMBED_DIM, Vec::len);
-        if speakers.iter().any(|s| query_len(s) != TS_EMBED_DIM) {
+        let wrong_len = |q: &Option<Vec<f32>>| q.as_ref().is_some_and(|q| q.len() != TS_EMBED_DIM);
+        if speakers
+            .iter()
+            .any(|s| wrong_len(&s.query) || wrong_len(&s.neg_query))
+        {
             return invalid("a target-speaker query has 768 values");
         }
         let ids: Vec<i32> = speakers.iter().map(|s| s.id).collect();
         let mut activity = Vec::with_capacity(speakers.len() * frames);
-        let mut query = Vec::with_capacity(speakers.len() * TS_EMBED_DIM);
         for s in speakers {
             activity.extend_from_slice(&s.activity);
-            match &s.query {
-                Some(q) => query.extend_from_slice(q),
-                None => query.resize(query.len() + TS_EMBED_DIM, 0.0),
-            }
         }
+        // Zeros stand for a missing vector.
+        let rows = |of: fn(&TargetSpeaker) -> &Option<Vec<f32>>| {
+            let mut out = vec![0f32; speakers.len() * TS_EMBED_DIM];
+            for (row, s) in out.chunks_exact_mut(TS_EMBED_DIM).zip(speakers) {
+                if let Some(q) = of(s) {
+                    row.copy_from_slice(q);
+                }
+            }
+            out
+        };
+        let query = rows(|s| &s.query);
+        let neg_query = rows(|s| &s.neg_query);
 
         let mut params: sys::transcribe_cohere_v2_ts_params = unsafe { std::mem::zeroed() };
         unsafe { sys::transcribe_cohere_v2_ts_params_init(&mut params) };
@@ -287,6 +297,7 @@ impl Session {
         params.n_activity_frames = clamp_len(frames)?;
         params.activity_frame_ms = options.activity_frame_ms;
         params.query = query.as_ptr();
+        params.neg_query = neg_query.as_ptr();
         params.timestamps = options.timestamps.to_raw();
 
         let status = self.model.with_compute(

@@ -18,6 +18,15 @@ constexpr int   kHidden  = 256;    // layer-0 kernel
 constexpr int   kCsaHd   = 96;     // 8 heads
 constexpr int   kSimDim  = 64;
 constexpr float kNormEps = 1e-5f;  // torch LayerNorm
+constexpr float kNoQuery = 1e-3f;  // a shorter enrollment vector counts as none
+
+double norm768(const float * x) {
+    double sq = 0.0;
+    for (int d = 0; d < kD; ++d) {
+        sq += static_cast<double>(x[d]) * x[d];
+    }
+    return std::sqrt(sq);
+}
 
 }  // namespace
 
@@ -36,7 +45,7 @@ TsAdapter::~TsAdapter() {
 
 std::shared_ptr<const TsAdapter> ts_create_adapter(const TsSidecar & file, ggml_backend_t backend, bool promote_f16) {
     auto ad            = std::make_shared<TsAdapter>();
-    ad->kind           = file.kind;
+    ad->layout         = file.layout;
     ad->variant        = file.variant;
     ad->profile        = file.profile_name;
     ad->weights_source = file.weights_source;
@@ -96,7 +105,10 @@ std::shared_ptr<const TsAdapter> ts_create_adapter(const TsSidecar & file, ggml_
         const auto b = host(p + "null_logit_bias");
         std::copy(b.begin(), b.end(), ad->null_logit_bias.begin() + 8 * j);
     }
-    if (ad->kind != TsKind::T) {
+    if (ad->layout.contrast) {
+        ad->neg_lambda = 1.0f / (1.0f + std::exp(-host("enc.ts.enr_contrast.raw_lambda")[0]));
+    }
+    if (ad->layout.kind != TsKind::T) {
         const std::string   p = "enc.ts.sub_kernel.";
         TsAdapter::Kernel & k = ad->kernel;
         k.audio_in            = linear(p + "audio_in", kD, kHidden);
@@ -110,22 +122,22 @@ std::shared_ptr<const TsAdapter> ts_create_adapter(const TsSidecar & file, ggml_
         k.norm2               = norm(p + "norm2", kHidden);
         k.out_proj            = linear(p + "out_proj", kHidden, 2 * kD);
     }
-    if (ad->kind != TsKind::K) {
+    if (ad->layout.kind != TsKind::K) {
         ad->fddt.resize(24);
         ad->solo.resize(24);
         ad->cross.resize(24);
         ad->refine.resize(24);
-        for (int i = 0; i < 24; ++i) {
+        for (int i = ad->layout.fork_layer; i < 24; ++i) {
             ad->fddt[i] = ggml_new_tensor_2d(ad->ctx, GGML_TYPE_F32, kTsStnoChans, 2 * kD);
         }
-        for (int i : ts_solo_layers(ad->kind)) {
+        for (int i : ts_solo_layers(ad->layout)) {
             const std::string       p = "enc.ts.solo_inj." + std::to_string(i) + ".";
             TsAdapter::SoloInject & s = ad->solo[i];
             s.fc1                     = linear(p + "fc1", kD, 256);
             s.fc2                     = linear(p + "fc2", 256, 2 * kD);
             s.scale                   = std::tanh(host(p + "gate")[0]);
         }
-        for (int i : ts_csa_layers(ad->kind)) {
+        for (int i : ts_csa_layers(ad->layout)) {
             const std::string         p = "enc.ts.cross." + std::to_string(i) + ".";
             const std::string         f = "enc.ts.cross_ffn." + std::to_string(i) + ".";
             TsAdapter::CrossSpeaker & c = ad->cross[i];
@@ -141,7 +153,7 @@ std::shared_ptr<const TsAdapter> ts_create_adapter(const TsSidecar & file, ggml_
             c.ffn_down                  = linear(f + "down_proj", 1024, kD);
             c.ffn_scale                 = std::tanh(host(f + "gate")[0]);
         }
-        for (int i : ts_ref_layers(ad->kind)) {
+        for (int i : ts_ref_layers(ad->layout)) {
             const std::string    p = "enc.ts.refine." + std::to_string(i) + ".";
             TsAdapter::Refiner & r = ad->refine[i];
             r.norm                 = norm(p + "norm", kD);
@@ -173,7 +185,7 @@ std::shared_ptr<const TsAdapter> ts_create_adapter(const TsSidecar & file, ggml_
     }
     // FDDT tables are stored channel by channel ([768, 4]); the graph wants
     // the four channels of one feature side by side.
-    for (size_t i = 0; i < ad->fddt.size(); ++i) {
+    for (size_t i = static_cast<size_t>(ad->layout.fork_layer); i < ad->fddt.size(); ++i) {
         const std::string p = "enc.ts.fddt." + std::to_string(i) + ".";
         const auto        w = host(p + "weight");
         const auto        b = host(p + "bias");
@@ -290,6 +302,24 @@ std::vector<float> ts_solo_weights(const float * pcm, size_t n_samples) {
     return out;
 }
 
+// P PosNegEnrollmentContrast.
+void ts_apply_contrast(const TsAdapter & ad, int G, const float * neg, float * query) {
+    if (!ad.layout.contrast) {
+        return;
+    }
+    for (int g = 0; g < G; ++g) {
+        float *       q = query + static_cast<size_t>(g) * kD;
+        const float * n = neg == nullptr ? nullptr : neg + static_cast<size_t>(g) * kD;
+        if (!(norm768(q) > kNoQuery)) {
+            std::fill_n(q, kD, 0.0f);
+        } else if (n != nullptr && norm768(n) > kNoQuery) {
+            for (int d = 0; d < kD; ++d) {
+                q[d] -= ad.neg_lambda * n[d];
+            }
+        }
+    }
+}
+
 TsInputs::TsInputs(int G_, int V_, const float * activity, const float * query_) :
     G(G_),
     V(V_),
@@ -338,16 +368,11 @@ TsInputs::TsInputs(int G_, int V_, const float * activity, const float * query_)
         for (int t = 0; t < V; ++t) {
             pool[static_cast<size_t>(g) * V + t] = static_cast<float>(sum > 0.5 ? a[t] / sum : 1.0 / V);
         }
-        double sq = 0.0;
-        for (int d = 0; d < kD; ++d) {
-            const double q = query[static_cast<size_t>(g) * kD + d];
-            sq += q * q;
-        }
         stats[4 * g]     = static_cast<float>(sum / V);
         stats[4 * g + 1] = peak;
         stats[4 * g + 2] = static_cast<float>(above / V);
-        stats[4 * g + 3] = static_cast<float>(std::sqrt(sq));
-        enrolled[g]      = stats[4 * g + 3] > 1e-3f ? 1.0f : 0.0f;
+        stats[4 * g + 3] = static_cast<float>(norm768(query.data() + static_cast<size_t>(g) * kD));
+        enrolled[g]      = stats[4 * g + 3] > kNoQuery ? 1.0f : 0.0f;
     }
 }
 
@@ -370,12 +395,14 @@ TsGraph::TsGraph(ggml_context * ctx, const TsAdapter & ad, int G, int V, Keep ke
     in_query_ = input("ts.query", kD, G, 1);
     in_pool_  = input("ts.pool", V, 1, G);
     in_stats_ = input("ts.stats", 4, G, 1);
-    if (ad.kind != TsKind::T) {
+    if (ad.layout.kind != TsKind::T) {
         in_mask_ = input("ts.mask_in", kTsMaskIn, V, G);
     }
-    if (ad.kind != TsKind::K) {
-        in_stno_     = input("ts.stno", kTsStnoChans, V, G);
-        in_enrolled_ = input("ts.enrolled", 1, 1, G);
+    if (ad.layout.kind != TsKind::K) {
+        in_stno_ = input("ts.stno", kTsStnoChans, V, G);
+        if (ad.layout.refiners) {
+            in_enrolled_ = input("ts.enrolled", 1, 1, G);
+        }
     }
     stno_ = in_stno_;
 }
@@ -415,10 +442,10 @@ ggml_tensor * TsGraph::dw_conv(ggml_tensor * x, const TsAdapter::Linear & l) con
     return ggml_add(ctx_, ggml_ssm_conv(ctx_, xt, l.w), l.b);     // [256, V, G]
 }
 
-// P SubsamplingSpeakerKernelV2: shift and scale the subsampled audio by who
-// speaks when and by the enrollment, before block 0.
-ggml_tensor * TsGraph::after_subsampling(ggml_tensor * x) {
-    if (ad_.kind == TsKind::T) {
+// P SubsamplingSpeakerKernelV2: shift and scale the shared audio stream (the
+// subsampler's, or a later block's) by who speaks when and by the enrollment.
+ggml_tensor * TsGraph::at_fork(ggml_tensor * x) {
+    if (ad_.layout.kind == TsKind::T) {
         return x;
     }
     const TsAdapter::Kernel & k  = ad_.kernel;
@@ -449,7 +476,7 @@ ggml_tensor * TsGraph::after_subsampling(ggml_tensor * x) {
 }
 
 ggml_tensor * TsGraph::before_block(int il, ggml_tensor * x) {
-    if (ad_.kind == TsKind::K) {
+    if (ad_.layout.kind == TsKind::K) {
         return x;
     }
     const std::string id = std::to_string(il);
@@ -512,7 +539,7 @@ ggml_tensor * TsGraph::stno_of(ggml_tensor * a) const {
 }
 
 ggml_tensor * TsGraph::after_block(int il, ggml_tensor * x) {
-    if (ad_.kind == TsKind::K) {
+    if (ad_.layout.kind == TsKind::K) {
         return x;
     }
     const std::string id = std::to_string(il);

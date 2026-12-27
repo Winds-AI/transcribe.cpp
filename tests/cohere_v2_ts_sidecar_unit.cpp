@@ -1,5 +1,5 @@
-// cohere_v2_ts_sidecar_unit.cpp - the target-speaker sidecar contract: the
-// three layouts in three profiles are accepted, and every single deviation
+// cohere_v2_ts_sidecar_unit.cpp - the target-speaker sidecar contract: every
+// layout in three profiles is accepted, and every single deviation
 // from them is refused before anything is allocated. Files are written byte
 // by byte here, so a malformed one can say exactly what it is meant to.
 // Also the speaker mask of 1 to 8 rows, on the host and in a graph. Needs no
@@ -105,9 +105,9 @@ struct File {
     std::string               poison;            // tensor whose first value becomes `poison_with`
     Bytes                     poison_with;
 
-    File(const std::string & variant, TsKind kind, const std::string & profile, TsProfile p) {
-        const bool k = kind == TsKind::K, t = kind == TsKind::T;
-        tensors = ts_expected_tensors(kind, p);
+    File(const std::string & variant, const TsLayout & l, const std::string & profile, TsProfile p) {
+        const bool k = l.kind == TsKind::K, t = l.kind == TsKind::T;
+        tensors = ts_expected_tensors(l, p);
         kv      = {
                  str("general.architecture", "cohere_v2_ts_adapter"),
                  str("general.name", "Cohere-TS v2 Target-Speaker Adapter"),
@@ -140,9 +140,17 @@ struct File {
                  u32(P + "step", 1234),
         };
         if (!k) {
-            kv.push_back(i32s(P + "csa_layers", ts_csa_layers(kind)));
-            kv.push_back(i32s(P + "ref_layers", ts_ref_layers(kind)));
-            kv.push_back(i32s(P + "solo_layers", ts_solo_layers(kind)));
+            kv.push_back(i32s(P + "csa_layers", ts_csa_layers(l)));
+            if (l.refiners) {  // the exporter leaves an empty list out
+                kv.push_back(i32s(P + "ref_layers", ts_ref_layers(l)));
+            }
+            kv.push_back(i32s(P + "solo_layers", ts_solo_layers(l)));
+        }
+        if (l.fork_layer != 0) {
+            kv.push_back(u32(P + "fork_layer", static_cast<uint32_t>(l.fork_layer)));
+        }
+        if (l.contrast) {
+            kv.push_back(u32(P + "enable_neg_enroll", 1));
         }
     }
 
@@ -293,7 +301,8 @@ void test_layouts() {
         std::string why;
         CHECK(ts_parse_sidecar(b, s, why) == TRANSCRIBE_OK);
         CHECK(why.empty());
-        CHECK(s.kind == r.kind && s.profile == r.profile && s.variant == r.variant);
+        CHECK(s.layout.fork_layer == 0 && s.layout.refiners && !s.layout.contrast);
+        CHECK(s.layout.kind == r.kind && s.profile == r.profile && s.variant == r.variant);
         CHECK(s.step == 1234 && s.weights_source == "ema" && s.pad_id == 2 && s.eos_id == 3);
         CHECK(s.prompt_ids == std::vector<int32_t>({ 13764, 7, 4, 5, 221, 62 }));
         CHECK(s.tensors.size() == want.size());
@@ -301,6 +310,131 @@ void test_layouts() {
             CHECK(s.at(t.name).nbytes == data_size(t));
         }
     }
+}
+
+// Fork layer, no refiners, negative enrollment. The digests are the exporter's
+// for the Stage-3 network, cohere_ts_v2 without refiners and with contrast.
+void test_later_layouts() {
+    struct Row {
+        int          fork;
+        const char * digest[3];
+    };
+
+    const Row rows[] = {
+        { 0,
+         { "a981e3886815c7bf0b642bf94a93e79f648343ba8ed1f60bf196dd9eb32c4d65",
+            "3706180ed140fdcaea6b8cccb48c6023d49253cea9248d964f4cbe6731a4dd1f",
+            "dc4e1beb22cb2fcc425ea4c289e8861eef102b990c072f4345e670325b433ecc" } },
+        { 4,
+         { "ce646b7410cc26da8a9ba04807a30ae40fe8e74c00ed6f49694a4eab2dcd3aed",
+            "57f1f42845649adbbf2b9ed65b6982316cc27cdd3e1cf39f4f5019e4d638689e",
+            "21ebb26c4edbe8d8cd4a88920fe30d63517505f4e44290c4071e5a5427344e54" } },
+        { 8,
+         { "e603f80623dc8235db72ae3f7ad3dc66ee5fc23e9dc4807d5e356eb77361c5cd",
+            "2079f14dc0622b36bbef9e47e6de6d37ab0f2c81f297941afb415342ae8db02d",
+            "a461383f49a2d6f7003760e72f92d107c4a21475a027c6f8e1b4efeebb428ef8" } },
+        { 12,
+         { "ab555717d534769da69ced134df9dbdcd767b4053ed5d5e1b1c3ebb60b8c5475",
+            "4b5a43ffe55cd87eb30bfae4402e4dcee43a06ba8fd01cb20c2328593f3b77d2",
+            "9240da8a423faa2c16d5f5582c4be670ff445e803d56bffa1ed59a8e46c65541" } },
+    };
+    const TsProfile    profiles[] = { TsProfile::F32, TsProfile::F16, TsProfile::Q8_0 };
+    const char * const names[]    = { "f32", "f16", "q8_0" };
+    for (const Row & r : rows) {
+        const TsLayout l(TsKind::V, r.fork, false, true);
+        for (int p = 0; p < 3; ++p) {
+            CHECK(ts_schema_sha256(ts_expected_tensors(l, profiles[p])) == r.digest[p]);
+        }
+    }
+    // Every combination parses back to itself, and nothing sits below the fork.
+    for (TsKind kind : { TsKind::K, TsKind::T, TsKind::V }) {
+        const char * variant = kind == TsKind::K ? "sub_kernel_ln" : kind == TsKind::T ? "cohere_ts" : "cohere_ts_v2";
+        for (int fork : { 0, 4, 8, 12 }) {
+            for (int bits = 0; bits < 4; ++bits) {
+                const TsLayout l(kind, fork, (bits & 1) != 0, (bits & 2) != 0);
+                for (int p = 0; p < 3; ++p) {
+                    const Bytes b = File(variant, l, names[p], profiles[p]).write();
+                    TsSidecar   s;
+                    std::string why;
+                    CHECK(ts_parse_sidecar(b, s, why) == TRANSCRIBE_OK);
+                    CHECK(s.layout.kind == kind && s.layout.fork_layer == fork && s.layout.contrast == l.contrast);
+                    CHECK(kind == TsKind::K || s.layout.refiners == l.refiners);
+                }
+                for (const auto & layers : { ts_csa_layers(l), ts_ref_layers(l), ts_solo_layers(l) }) {
+                    for (int i : layers) {
+                        CHECK(i >= fork && i < 24);
+                    }
+                }
+                CHECK(ts_ref_layers(l).empty() == (kind == TsKind::K || !l.refiners));
+            }
+        }
+    }
+
+    const TsLayout l(TsKind::V, 8, false, true);
+    const File     ok("cohere_ts_v2", l, "q8_0", TsProfile::Q8_0);
+    // An empty list written out says the same as no list.
+    File           f = ok;
+    f.set(i32s(P + "ref_layers", {}));
+    TsSidecar   s;
+    std::string why;
+    CHECK(ts_parse_sidecar(f.write(), s, why) == TRANSCRIBE_OK && !s.layout.refiners);
+    f = ok;
+    f.set(i32s(P + "ref_layers", { 11, 15, 19 }));
+    refuse("refiners named, tensors absent", f, "missing tensor 'enc.ts.refine.11");
+    f = File("cohere_ts_v2", TsLayout(TsKind::V, 8, true, true), "q8_0", TsProfile::Q8_0);
+    f.drop(P + "ref_layers");
+    refuse("refiner tensors, none named", f, "unexpected tensor 'enc.ts.refine.11");
+    for (uint32_t fork : { 1u, 7u, 16u, 24u, 0x80000000u }) {
+        f = ok;
+        f.set(u32(P + "fork_layer", fork));
+        refuse("fork layer", f, "fork_layer");
+    }
+    f = ok;
+    f.set(u32(P + "fork_layer", 12));
+    refuse("another fork's layers", f, "csa_layers");
+    f = ok;
+    f.drop(P + "fork_layer");
+    refuse("fork layer dropped", f, "csa_layers");
+    f = ok;
+    f.set(u32(P + "enable_neg_enroll", 2));
+    refuse("contrast flag", f, "enable_neg_enroll");
+    f = ok;
+    f.drop(P + "enable_neg_enroll");
+    refuse("weight without its flag", f, "unexpected tensor 'enc.ts.enr_contrast.raw_lambda'");
+    f = File("cohere_ts_v2", TsLayout(TsKind::V, 8, false, false), "q8_0", TsProfile::Q8_0);
+    f.set(u32(P + "enable_neg_enroll", 1));
+    refuse("flag without its weight", f, "missing tensor 'enc.ts.enr_contrast.raw_lambda'");
+    for (const char * key : { "fork_layer", "enable_neg_enroll" }) {
+        f = ok;
+        f.set(str(P + key, "8"));
+        refuse("mistyped", f, "wrong type");
+    }
+}
+
+// Own enrollment less a share of the other's, on the host.
+void test_contrast() {
+    constexpr size_t   d = TRANSCRIBE_COHERE_V2_TS_EMBED_DIM;
+    std::vector<float> query(4 * d, 0.0f), neg(4 * d, 0.0f);
+    query[0]         = 1.0f;  // row 0: both
+    neg[1]           = 1.0f;
+    query[d]         = 1.0f;  // row 1: no other speaker
+    neg[2 * d]       = 1.0f;  // row 2: only the other speaker
+    query[3 * d + 5] = 0.6f;  // row 3: they overlap
+    query[3 * d + 6] = 0.8f;
+    neg[3 * d + 5]   = 1.0f;
+    const auto given = query;
+    TsAdapter  ad;
+    ad.neg_lambda = 0.25f;
+    ts_apply_contrast(ad, 4, neg.data(), query.data());
+    CHECK(query == given);  // not a sidecar with contrast
+    ad.layout.contrast = true;
+    ts_apply_contrast(ad, 4, nullptr, query.data());
+    CHECK(query == given);
+    ts_apply_contrast(ad, 4, neg.data(), query.data());
+    auto want       = given;
+    want[1]         = -0.25f;
+    want[3 * d + 5] = 0.6f - 0.25f;
+    CHECK(query == want);
 }
 
 void test_header() {
@@ -393,7 +527,8 @@ void test_metadata() {
         f.set(i32s(P + key, { 1, 2 }));
         refuse(key, f, key);
         f.drop(P + key);
-        refuse(key, f, key);
+        // Without ref_layers the file claims to have no refiners.
+        refuse(key, f, std::strcmp(key, "ref_layers") == 0 ? "unexpected tensor 'enc.ts.refine" : key);
     }
 }
 
@@ -648,6 +783,12 @@ void test_api_guards() {
                   offsetof(transcribe_cohere_v2_ts_row, eos_hit) == 24 &&
                   offsetof(transcribe_cohere_v2_ts_row, cap_hit) == 25 &&
                   offsetof(transcribe_cohere_v2_ts_row, null_logit_margin_min) == 28);
+    // So were the negative vectors, and what get_info says of newer sidecars.
+    static_assert(offsetof(transcribe_cohere_v2_ts_params, timestamps) == 72 &&
+                  offsetof(transcribe_cohere_v2_ts_params, neg_query) == 80 &&
+                  offsetof(transcribe_cohere_v2_ts_info, weights_source) == 32 &&
+                  offsetof(transcribe_cohere_v2_ts_info, fork_layer) == 40);
+    CHECK(rp.neg_query == nullptr && info.fork_layer == 0 && !info.neg_enroll);
     transcribe_cohere_v2_ts_attach_params_init(nullptr);
     transcribe_cohere_v2_ts_info_init(nullptr);
     transcribe_cohere_v2_ts_params_init(nullptr);
@@ -683,6 +824,8 @@ void test_api_guards() {
 
 int main() {
     test_layouts();
+    test_later_layouts();
+    test_contrast();
     test_header();
     test_metadata();
     test_tensors();

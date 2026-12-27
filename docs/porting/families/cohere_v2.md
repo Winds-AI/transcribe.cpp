@@ -392,9 +392,18 @@ decoder builders, `ts_run` in `model.cpp`.
   null key/value slot in every decoder cross-attention. Only
   `frame_policy = valid_v1` is accepted; the pilots' `gn8_time` kernel norm is
   refused by name.
-- The reader takes exactly the nine layouts (three networks in f32, f16,
-  q8_0), checked by a digest over the tensor table before anything is
-  allocated, and only for the base file named by `base_sha256`.
+- Files may differ in three more ways, named in their metadata (`TsLayout`).
+  `fork_layer` (0, 4, 8, 12): the blocks below it run once for all rows, with no
+  conditioning, then the speaker kernel runs and the rows part. `ref_layers`
+  absent or empty: no mask refiners. `enable_neg_enroll`: a learned weight
+  `sigmoid(raw_lambda)` for subtracting another speaker's enrollment
+  (`neg_query`) from the row's own; done on the host, before anything reads the
+  vector.
+- The CTC head reads block 8. At `fork_layer` 12 that block is shared, so all
+  rows align their words against one set of CTC logits, those of an ordinary run.
+- The reader takes exactly these layouts in f32, f16 and q8_0, checked by a
+  digest over the tensor table before anything is allocated, and only for the
+  base file named by `base_sha256`.
 - Ordinary runs never look at the sidecar: their graphs are the same with one
   attached.
 - Conditioned encoder graphs drop the subsampler's last frame when it lies past

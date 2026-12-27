@@ -48,6 +48,10 @@ struct transcribe_cohere_v2_ts_info {
     const char * variant;        /* "sub_kernel", "sub_kernel_ln", "cohere_ts" or "cohere_ts_v2"; NULL = none */
     const char * profile;        /* "f32", "f16" or "q8_0"; NULL = none */
     const char * weights_source; /* "raw" or "ema"; NULL = none */
+    /* Encoder blocks that run once for all rows, before any speaker
+     * conditioning: 0, 4, 8 or 12. More makes further rows cheaper. */
+    uint32_t     fork_layer;
+    bool         neg_enroll; /* the sidecar makes use of neg_query */
 };
 
 /*
@@ -81,6 +85,12 @@ struct transcribe_cohere_v2_ts_params {
     const char *              language;
     /* As transcribe_run_params::timestamps: AUTO gives words and token rows. */
     transcribe_timestamp_kind timestamps;
+    /* Whom each row is NOT: vectors like `query`, one per row and all zero for
+     * none, from another speaker of the recording (of several: their mean,
+     * scaled back to unit length). A sidecar trained for it (info.neg_enroll)
+     * subtracts a learned share of it from the row's query; a row without a
+     * query, and any other sidecar, ignores it. NULL = none. */
+    const float *             neg_query;
 };
 
 /* One row's result beyond its text. */

@@ -4,7 +4,8 @@
 // INTERNAL to src/arch/cohere_v2/. The reader works on the raw bytes, not on
 // gguf_context: ggml drops trailing singleton dimensions, and the layout
 // digest covers every tensor's rank as written. It allocates no backend
-// memory and accepts exactly three layouts in three storage profiles.
+// memory and accepts a closed set of layouts (TsLayout) in three storage
+// profiles.
 
 #pragma once
 
@@ -23,6 +24,26 @@ namespace transcribe::cohere_v2 {
 enum class TsKind { K, T, V };
 enum class TsProfile { F32, F16, Q8_0 };
 
+// Which modules a sidecar has and where they sit. The defaults are the first
+// generation of files, whose metadata names only the variant.
+struct TsLayout {
+    TsKind kind;
+    // The first `fork_layer` encoder blocks run once, for all speakers and
+    // without any conditioning. The speaker kernel follows them and every other
+    // module sits at or above this block. 0, 4, 8 or 12.
+    int    fork_layer = 0;
+    bool   refiners   = true;   // T, V: re-estimate the speaker mask on the way up
+    bool   contrast   = false;  // a learned weight for subtracting another speaker's enrollment
+
+    TsLayout(TsKind k) : kind(k) {}
+
+    TsLayout(TsKind k, int fork, bool refine, bool contrast_) :
+        kind(k),
+        fork_layer(fork),
+        refiners(refine),
+        contrast(contrast_) {}
+};
+
 struct TsTensorSpec {
     std::string          name;
     ggml_type            type;
@@ -30,18 +51,18 @@ struct TsTensorSpec {
 };
 
 // Zero-based encoder layers carrying each module (empty for K).
-std::vector<int> ts_csa_layers(TsKind kind);
-std::vector<int> ts_ref_layers(TsKind kind);
-std::vector<int> ts_solo_layers(TsKind kind);
+std::vector<int> ts_csa_layers(const TsLayout & l);
+std::vector<int> ts_ref_layers(const TsLayout & l);  // also empty without refiners
+std::vector<int> ts_solo_layers(const TsLayout & l);
 
-// The one tensor list a file of this kind and profile may hold, by name.
-std::vector<TsTensorSpec> ts_expected_tensors(TsKind kind, TsProfile profile);
+// The one tensor list a file of this layout and profile may hold, by name.
+std::vector<TsTensorSpec> ts_expected_tensors(const TsLayout & l, TsProfile profile);
 
 // SHA-256 over "name type ne0,ne1,...\n" lines.
 std::string ts_schema_sha256(const std::vector<TsTensorSpec> & tensors);
 
 struct TsSidecar {
-    TsKind               kind    = TsKind::K;
+    TsLayout             layout  = TsKind::K;
     TsProfile            profile = TsProfile::F32;
     std::string          variant;
     std::string          profile_name;
@@ -60,7 +81,7 @@ struct TsSidecar {
 
     std::vector<Tensor> tensors;  // in ts_expected_tensors order
 
-    // The named tensor; it exists for every name of the kind's list.
+    // The named tensor; it exists for every name of the layout's list.
     const Tensor & at(const std::string & name) const;
 };
 

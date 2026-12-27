@@ -10,6 +10,7 @@
 //   - row ids stay with their rows, also when rows end at different steps;
 //   - out-of-contract requests are refused and leave the last result alone;
 //   - length cap, abort, 10 ms activity, time offset, enrollment vector;
+//   - a negative enrollment counts only where the sidecar and the row take one;
 //   - a run finishes on its sidecar even when that is detached meanwhile.
 //
 // Gating: built with TRANSCRIBE_BUILD_REAL_MODEL_TESTS. At run time needs
@@ -300,6 +301,45 @@ void check_group(const transcribe_session * s, const Request & r, int G) {
     CHECK(transcribe_cohere_v2_ts_get_row(s, G, &none) == TRANSCRIBE_ERR_INVALID_ARG);
 }
 
+// neg_query: zeros, a caller whose struct ends before it, and a row without a
+// query change nothing; elsewhere it moves its own row exactly when the sidecar
+// has learned a weight for it.
+void negative_enrollment(transcribe_session *       s,
+                         const std::vector<float> & audio,
+                         const std::vector<float> & solo,
+                         bool                       used) {
+    Request r(audio, 0, 40123, 3, solo);  // row 1 has a query
+    CHECK(r.run(s) == TRANSCRIBE_OK);
+    const std::string  without = snapshot_rows(s);
+    std::vector<float> neg(3 * static_cast<size_t>(kDim), 0.0f);
+    r.p.neg_query = neg.data();
+    CHECK(r.run(s) == TRANSCRIBE_OK);
+    CHECK(snapshot_rows(s) == without);
+
+    std::copy(solo.rbegin(), solo.rend(), neg.begin());  // row 0 has no query
+    CHECK(r.run(s) == TRANSCRIBE_OK);
+    CHECK(snapshot_rows(s) == without);
+
+    std::copy(solo.rbegin(), solo.rend(), neg.begin() + kDim);
+    r.p.struct_size = offsetof(transcribe_cohere_v2_ts_params, neg_query);
+    CHECK(r.run(s) == TRANSCRIBE_OK);
+    CHECK(snapshot_rows(s) == without);
+    transcribe_cohere_v2_ts_params_init(&r.p);
+    r.p.n_samples         = 40123;
+    r.p.n_rows            = 3;
+    r.p.n_activity_frames = transcribe_cohere_v2_ts_n_frames(40123);
+    r.p.neg_query         = neg.data();
+    CHECK(r.run(s) == TRANSCRIBE_OK);
+    CHECK((snapshot_rows(s) != without) == used);
+
+    const std::string last = snapshot_rows(s);
+    neg[kDim] += 0.5f;  // no longer unit length
+    CHECK(r.run(s) == TRANSCRIBE_ERR_INVALID_ARG);
+    neg[kDim] = std::numeric_limits<float>::quiet_NaN();
+    CHECK(r.run(s) == TRANSCRIBE_ERR_INVALID_ARG);
+    CHECK(snapshot_rows(s) == last);
+}
+
 // Up to eight rows: all sizes, sizes following each other on one session, and
 // activities at exactly 0 and 1. `fresh` opens a session nothing ran on.
 template <typename Fresh>
@@ -442,7 +482,16 @@ int main() {
     }
     auto info = info_of(model);
     CHECK(info.attached && info.variant != nullptr && info.profile != nullptr && info.weights_source != nullptr);
-    std::fprintf(stderr, "cohere_v2_ts_e2e: %s %s step %u\n", info.variant, info.profile, info.step);
+    CHECK(info.fork_layer % 4 == 0 && info.fork_layer <= 12);
+    std::fprintf(stderr, "cohere_v2_ts_e2e: %s %s step %u fork %u neg %d\n", info.variant, info.profile, info.step,
+                 info.fork_layer, info.neg_enroll);
+    // A caller that knows only the fields up to weights_source gets only those.
+    transcribe_cohere_v2_ts_info old;
+    transcribe_cohere_v2_ts_info_init(&old);
+    old.struct_size = offsetof(transcribe_cohere_v2_ts_info, fork_layer);
+    old.fork_layer  = 77;
+    CHECK(transcribe_cohere_v2_ts_get_info(model, &old) == TRANSCRIBE_OK);
+    CHECK(old.attached && old.fork_layer == 77);
     CHECK(stock_run(s, clip) == stock);
     CHECK(stock_batch(s, clip) == batch);
 
@@ -486,6 +535,7 @@ int main() {
     CHECK(snapshot_rows(s) == first);
 
     many_rows(s, audio, solo, clip, stock, [&] { return session(80); });
+    negative_enrollment(s, audio, solo, info.neg_enroll);
     a.run(s);
     CHECK(snapshot_rows(s) == first);
 
@@ -568,9 +618,21 @@ int main() {
         CHECK(w.t0_ms == t0[static_cast<size_t>(k)] + 3600000);
     }
 
-    // An abort empties the whole group; the session goes on.
-    int polls = 0;
-    transcribe_set_abort_callback(s, [](void * n) { return ++*static_cast<int *>(n) > 3; }, &polls);
+    // An abort empties the whole group; the session goes on. The fourth poll is
+    // in the decode, unless every row ends on its first token: then the last.
+    struct Polls {
+        int n  = 0;
+        int at = 0;
+    } polls;
+
+    auto poll = [](void * p) {
+        Polls & c = *static_cast<Polls *>(p);
+        return ++c.n == c.at;
+    };
+    transcribe_set_abort_callback(s, poll, &polls);
+    b.run(s);
+    CHECK(polls.n > 0 && snapshot_rows(s) == second);
+    polls = { 0, std::min(4, polls.n) };
     CHECK(b.run(s) == TRANSCRIBE_ERR_ABORTED);
     CHECK(transcribe_was_aborted(s) && transcribe_batch_n_results(s) == 0);
     CHECK(transcribe_cohere_v2_ts_get_row(s, 0, &none) == TRANSCRIBE_ERR_INVALID_ARG);

@@ -362,6 +362,8 @@ impl Model {
                 info.profile = owned_str(raw.profile);
                 info.weights_source = owned_str(raw.weights_source);
                 info.step = raw.step;
+                info.fork_layer = raw.fork_layer;
+                info.neg_enroll = raw.neg_enroll;
                 info
             }))
         })?

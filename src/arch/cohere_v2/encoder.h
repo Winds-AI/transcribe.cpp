@@ -81,7 +81,7 @@ struct EncoderGraph {
 
     // Outputs.
     ggml_tensor * enc_dec_out = nullptr;  // [D, T_full, G]
-    ggml_tensor * ctc_logits  = nullptr;  // [n_classes, T_full, G] (heads)
+    ggml_tensor * ctc_logits  = nullptr;  // [n_classes, T_full, G] (heads); one row when ctc_layer is below the fork
     ggml_tensor * wbh_logits  = nullptr;  // [2, L, G] (heads)
     ggml_tensor * block0      = nullptr;  // [d, T_valid] (block0_only)
 

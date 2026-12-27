@@ -18,6 +18,11 @@ pub struct TargetSpeakerInfo {
     pub weights_source: String,
     /// Training step of the weights.
     pub step: u32,
+    /// Encoder blocks that run once for all speakers: 0, 4, 8 or 12. More makes
+    /// further speakers cheaper.
+    pub fork_layer: u32,
+    /// The sidecar makes use of [`TargetSpeaker::neg_query`].
+    pub neg_enroll: bool,
 }
 
 /// One speaker to transcribe.
@@ -37,6 +42,11 @@ pub struct TargetSpeaker {
     /// The speaker's `transcribe_cpp::Session::target_speaker_embedding`;
     /// `None` without one.
     pub query: Option<Vec<f32>>,
+    /// Whom this row is not: the embedding of another speaker of the recording,
+    /// or of several, their mean scaled back to unit length. Used only with a
+    /// `query` and a sidecar trained for it ([`TargetSpeakerInfo::neg_enroll`]),
+    /// ignored otherwise.
+    pub neg_query: Option<Vec<f32>>,
 }
 
 /// Settings for `transcribe_cpp::Session::run_target_speakers`.

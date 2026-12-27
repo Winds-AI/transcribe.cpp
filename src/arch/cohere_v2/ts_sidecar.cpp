@@ -106,7 +106,8 @@ class Cursor {
 
 struct Value {
     uint32_t             type = 0;
-    uint32_t             elem = 0;  // arrays
+    uint32_t             elem = 0;  // arrays: value type and length
+    uint64_t             n    = 0;
     uint32_t             u32  = 0;
     std::string          str;
     std::vector<int32_t> i32s;
@@ -134,26 +135,56 @@ std::string shape_text(const std::vector<int64_t> & ne) {
 
 }  // namespace
 
-std::vector<int> ts_csa_layers(TsKind kind) {
-    return kind == TsKind::K ? std::vector<int>{} : std::vector<int>{ 3, 7, 13, 19 };
-}
-
-std::vector<int> ts_ref_layers(TsKind kind) {
-    return kind == TsKind::K ? std::vector<int>{} : std::vector<int>{ 7, 13, 19 };
-}
-
-std::vector<int> ts_solo_layers(TsKind kind) {
-    switch (kind) {
-        case TsKind::T:
-            return { 0, 3, 7, 13 };
-        case TsKind::V:
-            return { 0, 3, 7, 13, 19 };
+// Where the modules sit for each fork layer (the trainer's FORK_LAYOUT_24L).
+std::vector<int> ts_csa_layers(const TsLayout & l) {
+    if (l.kind == TsKind::K) {
+        return {};
+    }
+    switch (l.fork_layer) {
+        case 4:
+            return { 6, 10, 15, 20 };
+        case 8:
+            return { 9, 13, 17, 21 };
+        case 12:
+            return { 13, 16, 19, 22 };
         default:
-            return {};
+            return { 3, 7, 13, 19 };
     }
 }
 
-std::vector<TsTensorSpec> ts_expected_tensors(TsKind kind, TsProfile profile) {
+std::vector<int> ts_ref_layers(const TsLayout & l) {
+    if (l.kind == TsKind::K || !l.refiners) {
+        return {};
+    }
+    switch (l.fork_layer) {
+        case 4:
+            return { 9, 14, 19 };
+        case 8:
+            return { 11, 15, 19 };
+        case 12:
+            return { 15, 19, 22 };
+        default:
+            return { 7, 13, 19 };
+    }
+}
+
+std::vector<int> ts_solo_layers(const TsLayout & l) {
+    if (l.kind == TsKind::K) {
+        return {};
+    }
+    switch (l.fork_layer) {
+        case 4:
+            return { 4, 8, 12, 16, 20 };
+        case 8:
+            return { 8, 11, 15, 19 };
+        case 12:
+            return { 12, 15, 19, 22 };
+        default:
+            return l.kind == TsKind::T ? std::vector<int>{ 0, 3, 7, 13 } : std::vector<int>{ 0, 3, 7, 13, 19 };
+    }
+}
+
+std::vector<TsTensorSpec> ts_expected_tensors(const TsLayout & l, TsProfile profile) {
     // H: the two matrices whose width is no multiple of Q8_0's 32-weight
     // block stay F16 in the Q8_0 profile. M: the large matrices.
     const ggml_type F = GGML_TYPE_F32;
@@ -180,7 +211,10 @@ std::vector<TsTensorSpec> ts_expected_tensors(TsKind kind, TsProfile profile) {
         add(p + "null_v", F, { 128, 1, 8, 1 });
         add(p + "null_logit_bias", F, { 1, 1, 8, 1 });
     }
-    if (kind != TsKind::T) {
+    if (l.contrast) {
+        add("enc.ts.enr_contrast.raw_lambda", F, { 1 });
+    }
+    if (l.kind != TsKind::T) {
         const std::string p = "enc.ts.sub_kernel.";
         affine(p + "audio_in", F, { 1, 768, 256 }, { 256 });
         affine(p + "mask_in", F, { 5, 5, 256 }, { 256 });
@@ -192,17 +226,18 @@ std::vector<TsTensorSpec> ts_expected_tensors(TsKind kind, TsProfile profile) {
         }
         affine(p + "out_proj", F, { 1, 256, 1536 }, { 1536 });
     }
-    if (kind != TsKind::K) {
+    if (l.kind != TsKind::K) {
+        // One table per block, the unused ones below the fork included.
         for (int i = 0; i < 24; ++i) {
             affine("enc.ts.fddt." + std::to_string(i), F, { 768, 4 }, { 768, 4 });
         }
-        for (int i : ts_solo_layers(kind)) {
+        for (int i : ts_solo_layers(l)) {
             const std::string p = "enc.ts.solo_inj." + std::to_string(i) + ".";
             affine(p + "fc1", M, { 768, 256 }, { 256 });
             affine(p + "fc2", M, { 256, 1536 }, { 1536 });
             add(p + "gate", F, { 1 });
         }
-        for (int i : ts_csa_layers(kind)) {
+        for (int i : ts_csa_layers(l)) {
             const std::string p = "enc.ts.cross." + std::to_string(i) + ".";
             affine(p + "norm", F, { 768 }, { 768 });
             for (const char * n : { "q", "k", "v", "out" }) {
@@ -216,7 +251,7 @@ std::vector<TsTensorSpec> ts_expected_tensors(TsKind kind, TsProfile profile) {
             affine(f + "down_proj", M, { 1024, 768 }, { 768 });
             add(f + "gate", F, { 1 });
         }
-        for (int i : ts_ref_layers(kind)) {
+        for (int i : ts_ref_layers(l)) {
             const std::string p = "enc.ts.refine." + std::to_string(i) + ".";
             affine(p + "norm", F, { 768 }, { 768 });
             affine(p + "act", F, { 768, 1 }, { 1 });
@@ -284,9 +319,8 @@ transcribe_status ts_parse_sidecar(const std::vector<uint8_t> & bytes, TsSidecar
         if (v.type == kString) {
             ok = c.str(v.str, kMaxString);
         } else if (v.type == kArray) {
-            uint64_t n = 0;
-            ok         = c.u32(v.elem) && c.u64(n) && n <= kMaxArray;
-            for (uint64_t k = 0; ok && k < n; ++k) {
+            ok = c.u32(v.elem) && c.u64(v.n) && v.n <= kMaxArray;
+            for (uint64_t k = 0; ok && k < v.n; ++k) {
                 std::string s;
                 uint32_t    w = 0;
                 if (v.elem == kI32) {
@@ -334,6 +368,11 @@ transcribe_status ts_parse_sidecar(const std::vector<uint8_t> & bytes, TsSidecar
         return v != nullptr ? v->u32 : 0u;
     };
 
+    // Added after the first files: absent means 0.
+    auto opt_u32 = [&](const char * key) {
+        return kv.count(kPrefix + std::string(key)) != 0 ? u32(key) : 0u;
+    };
+
     const Value * arch = find("general.architecture", kString);
     if (arch == nullptr || arch->str != "cohere_v2_ts_adapter") {
         return bad("not a cohere_v2 target-speaker sidecar (general.architecture is '" +
@@ -367,12 +406,12 @@ transcribe_status ts_parse_sidecar(const std::vector<uint8_t> & bytes, TsSidecar
     }
     const char * want_norm = "ln256";
     if (out.variant == "sub_kernel" || out.variant == "sub_kernel_ln") {
-        out.kind = TsKind::K;
+        out.layout = TsKind::K;
     } else if (out.variant == "cohere_ts") {
-        out.kind  = TsKind::T;
-        want_norm = "none";
+        out.layout = TsKind::T;
+        want_norm  = "none";
     } else if (out.variant == "cohere_ts_v2") {
-        out.kind = TsKind::V;
+        out.layout = TsKind::V;
     } else {
         return bad("variant '" + out.variant + "' is not supported", TRANSCRIBE_ERR_UNSUPPORTED_VARIANT);
     }
@@ -405,16 +444,16 @@ transcribe_status ts_parse_sidecar(const std::vector<uint8_t> & bytes, TsSidecar
     };
 
     for (const Fixed & f : {
-             Fixed{ "version",        2                               },
-             Fixed{ "enc_d_model",    768                             },
-             Fixed{ "dec_d_model",    1024                            },
-             Fixed{ "enc_n_layers",   24                              },
-             Fixed{ "dec_n_layers",   4                               },
-             Fixed{ "enc_n_heads",    8                               },
-             Fixed{ "dec_n_heads",    8                               },
-             Fixed{ "solo_emb_layer", 0                               },
-             Fixed{ "has_null_kv",    1                               },
-             Fixed{ "has_sub_kernel", out.kind == TsKind::T ? 0u : 1u }
+             Fixed{ "version",        2                                      },
+             Fixed{ "enc_d_model",    768                                    },
+             Fixed{ "dec_d_model",    1024                                   },
+             Fixed{ "enc_n_layers",   24                                     },
+             Fixed{ "dec_n_layers",   4                                      },
+             Fixed{ "enc_n_heads",    8                                      },
+             Fixed{ "dec_n_heads",    8                                      },
+             Fixed{ "solo_emb_layer", 0                                      },
+             Fixed{ "has_null_kv",    1                                      },
+             Fixed{ "has_sub_kernel", out.layout.kind == TsKind::T ? 0u : 1u }
     }) {
         const uint32_t got = u32(f.key);
         if (missing.empty() && got != f.want) {
@@ -422,6 +461,20 @@ transcribe_status ts_parse_sidecar(const std::vector<uint8_t> & bytes, TsSidecar
                        std::to_string(f.want));
         }
     }
+    const uint32_t fork = opt_u32("fork_layer");
+    if (fork != 0 && fork != 4 && fork != 8 && fork != 12) {
+        return bad(std::string("metadata '") + kPrefix + "fork_layer' is " + std::to_string(fork) +
+                   ", need 0, 4, 8 or 12");
+    }
+    const uint32_t contrast = opt_u32("enable_neg_enroll");
+    if (contrast > 1) {
+        return bad(std::string("metadata '") + kPrefix + "enable_neg_enroll' is not 0 or 1");
+    }
+    if (!missing.empty()) {
+        return bad("metadata '" + missing + "' is missing or has the wrong type");
+    }
+    out.layout.fork_layer           = static_cast<int>(fork);
+    out.layout.contrast             = contrast == 1;
     out.step                        = u32("step");
     out.pad_id                      = static_cast<int32_t>(u32("pad_id"));
     out.eos_id                      = static_cast<int32_t>(u32("eos_id"));
@@ -434,21 +487,31 @@ transcribe_status ts_parse_sidecar(const std::vector<uint8_t> & bytes, TsSidecar
     if (const Value * v = find(std::string(kPrefix) + "prompt_ids", kArray); v != nullptr) {
         out.prompt_ids = v->i32s;
     }
-    if (out.kind != TsKind::K) {
+    if (out.layout.kind != TsKind::K) {
+        // A file without refiners has an empty ref_layers, which gguf's Python
+        // writer leaves out altogether. The tensor table has to agree.
+        const auto refs     = kv.find(std::string(kPrefix) + "ref_layers");
+        const bool empty    = refs != kv.end() && refs->second.type == kArray && refs->second.n == 0;
+        out.layout.refiners = refs != kv.end() && !empty;
+        n_used += empty;
+
         struct Layers {
             const char *     key;
             std::vector<int> want;
         };
 
         for (const Layers & l : {
-                 Layers{ "csa_layers",  ts_csa_layers(out.kind)  },
-                 Layers{ "ref_layers",  ts_ref_layers(out.kind)  },
-                 Layers{ "solo_layers", ts_solo_layers(out.kind) }
+                 Layers{ "csa_layers",  ts_csa_layers(out.layout)  },
+                 Layers{ "ref_layers",  ts_ref_layers(out.layout)  },
+                 Layers{ "solo_layers", ts_solo_layers(out.layout) }
         }) {
+            if (l.want.empty()) {
+                continue;
+            }
             const Value * v = find(std::string(kPrefix) + l.key, kArray);
             if (v != nullptr && !std::equal(v->i32s.begin(), v->i32s.end(), l.want.begin(), l.want.end())) {
-                return bad(std::string("metadata '") + kPrefix + l.key + "' does not list variant '" + out.variant +
-                           "' layers");
+                return bad(std::string("metadata '") + kPrefix + l.key + "' does not list the layers of variant '" +
+                           out.variant + "' at fork_layer " + std::to_string(fork));
             }
         }
     }
@@ -477,7 +540,7 @@ transcribe_status ts_parse_sidecar(const std::vector<uint8_t> & bytes, TsSidecar
     }
 
     // ---- tensor table ----
-    const std::vector<TsTensorSpec> want = ts_expected_tensors(out.kind, out.profile);
+    const std::vector<TsTensorSpec> want = ts_expected_tensors(out.layout, out.profile);
     std::vector<TsTensorSpec>       got;
     std::vector<uint64_t>           offsets;
     for (uint64_t i = 0; i < n_tensors; ++i) {

@@ -281,11 +281,6 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
     eg.T_full   = t_full;
     eg.T_valid  = t_valid;
     const int T = t_full;
-    // Every row hears the same audio, so it is subsampled once; masks and RoPE
-    // broadcast over the rows.
-    if (G > 1) {
-        x = ggml_repeat_4d(ctx, x, d, T, G, 1);  // [d, T, G]
-    }
     if (cfg.ts != nullptr) {
         TsGraph::Keep keep;
         if (bd.keep(DumpLevel::Full)) {
@@ -294,7 +289,6 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
             };
         }
         eg.ts = std::make_unique<TsGraph>(ctx, *cfg.ts, G, T, keep);
-        x     = eg.ts->after_subsampling(x);
     }
 
     // ---- Masks and RoPE inputs (M CohereAsrV2Encoder.forward) ----
@@ -339,13 +333,27 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
     ggml_tensor * ctc_src = nullptr;
     ggml_tensor * wbh_src = nullptr;
 
+    // Every row hears the same audio, so what no speaker touches runs once: the
+    // subsampler, and the blocks below a sidecar's fork layer. Masks and RoPE
+    // broadcast over the rows.
+    const int fork = cfg.ts != nullptr ? cfg.ts->layout.fork_layer : 0;
+    int64_t   R    = 1;  // rows of the block being built
     for (int il = 0; il < hp.enc_n_layers; ++il) {
         const EncBlock & b   = w.blocks[il];
         const bool       det = detail[il] && bd.keep(DumpLevel::Full);
         char             pfx[48];
         std::snprintf(pfx, sizeof(pfx), "enc.block.%d", il);
         const std::string P(pfx);
-        if (eg.ts != nullptr) {
+        if (il == fork) {
+            R = G;
+            if (G > 1) {
+                x = ggml_repeat_4d(ctx, x, d, T, G, 1);  // [d, T, G]
+            }
+            if (eg.ts != nullptr) {
+                x = eg.ts->at_fork(x);
+            }
+        }
+        if (eg.ts != nullptr && il >= fork) {
             x = eg.ts->before_block(il, x);
         }
 
@@ -373,13 +381,13 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
                 // One matmul over q || k || v, then strided views per part.
                 ggml_tensor * qkv = ggml_mul_mat(ctx, b.attn_qkv_w, h);  // [3d, T]
                 const size_t  es  = ggml_element_size(qkv);
-                q                 = ggml_view_4d(ctx, qkv, hd, nh, T, G, hd * es, qkv->nb[1], qkv->nb[2], 0);
-                k                 = ggml_view_4d(ctx, qkv, hd, nh, T, G, hd * es, qkv->nb[1], qkv->nb[2], d * es);
-                v                 = ggml_view_4d(ctx, qkv, hd, nh, T, G, hd * es, qkv->nb[1], qkv->nb[2], 2 * d * es);
+                q                 = ggml_view_4d(ctx, qkv, hd, nh, T, R, hd * es, qkv->nb[1], qkv->nb[2], 0);
+                k                 = ggml_view_4d(ctx, qkv, hd, nh, T, R, hd * es, qkv->nb[1], qkv->nb[2], d * es);
+                v                 = ggml_view_4d(ctx, qkv, hd, nh, T, R, hd * es, qkv->nb[1], qkv->nb[2], 2 * d * es);
             } else {
-                q = ggml_reshape_4d(ctx, ggml_mul_mat(ctx, b.attn_q_w, h), hd, nh, T, G);
-                k = ggml_reshape_4d(ctx, ggml_mul_mat(ctx, b.attn_k_w, h), hd, nh, T, G);
-                v = ggml_reshape_4d(ctx, ggml_mul_mat(ctx, b.attn_v_w, h), hd, nh, T, G);
+                q = ggml_reshape_4d(ctx, ggml_mul_mat(ctx, b.attn_q_w, h), hd, nh, T, R);
+                k = ggml_reshape_4d(ctx, ggml_mul_mat(ctx, b.attn_k_w, h), hd, nh, T, R);
+                v = ggml_reshape_4d(ctx, ggml_mul_mat(ctx, b.attn_v_w, h), hd, nh, T, R);
             }
             if (eg.rope_pos != nullptr) {
                 q = ggml_rope_ext(ctx, bd.rms(q, b.attn_q_norm), eg.rope_pos, nullptr, hd, GGML_ROPE_TYPE_NEOX, 0,
@@ -397,7 +405,7 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
                 ggml_tensor * K = ggml_cont(ctx, ggml_permute(ctx, k, 0, 2, 1, 3));   // [hd, T, H]
                 ggml_tensor * V = ggml_cont(ctx, ggml_permute(ctx, v, 0, 2, 1, 3));   // [hd, T, H]
                 o               = ggml_flash_attn_ext(ctx, Q, K, V, attn_mask_fa, kq_scale, 0.0f, 0.0f);
-                o               = ggml_reshape_3d(ctx, o, d, T, G);                   // already [hd, H, T, G]
+                o               = ggml_reshape_3d(ctx, o, d, T, R);                   // already [hd, H, T, R]
             } else {
                 ggml_tensor * Q  = ggml_permute(ctx, q, 0, 2, 1, 3);                  // [hd, T, H]
                 ggml_tensor * K  = ggml_permute(ctx, k, 0, 2, 1, 3);                  // [hd, T, H]
@@ -406,7 +414,7 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
                 kq               = ggml_soft_max_ext(ctx, kq, eg.attn_mask, kq_scale, 0.0f);
                 o                = ggml_mul_mat(ctx, Vt, kq);                         // [hd, T_q, H]
                 o                = ggml_cont(ctx, ggml_permute(ctx, o, 0, 2, 1, 3));  // [hd, H, T]
-                o                = ggml_reshape_3d(ctx, o, d, T, G);
+                o                = ggml_reshape_3d(ctx, o, d, T, R);
             }
             o = bd.linear(o, b.attn_out_w, b.attn_out_b);
             if (det) {
@@ -423,8 +431,8 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
             }
             ggml_tensor * c  = bd.linear(h, b.conv_pw1_w, b.conv_pw1_b);  // [2d, T]
             // GLU over channels: first half * sigmoid(second half).
-            ggml_tensor * ca = ggml_view_3d(ctx, c, d, T, G, c->nb[1], c->nb[2], 0);
-            ggml_tensor * cb = ggml_view_3d(ctx, c, d, T, G, c->nb[1], c->nb[2], static_cast<size_t>(d) * c->nb[0]);
+            ggml_tensor * ca = ggml_view_3d(ctx, c, d, T, R, c->nb[1], c->nb[2], 0);
+            ggml_tensor * cb = ggml_view_3d(ctx, c, d, T, R, c->nb[1], c->nb[2], static_cast<size_t>(d) * c->nb[0]);
             c                = ggml_mul(ctx, ca, ggml_sigmoid(ctx, cb));  // [d, T]
             if (eg.conv_mask != nullptr) {
                 c = ggml_mul(ctx, c, eg.conv_mask);                       // masked_fill of the padding frame
@@ -434,9 +442,9 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
             const int     kp = (hp.enc_conv_kernel - 1) / 2;
             ggml_tensor * ct = ggml_cont(ctx, ggml_transpose(ctx, c));  // [T, d]
             ct               = ggml_pad_ext(ctx, ct, kp, kp, 0, 0, 0, 0, 0, 0);
-            ct               = ggml_reshape_3d(ctx, ct, T + 2 * kp, d, G);
+            ct               = ggml_reshape_3d(ctx, ct, T + 2 * kp, d, R);
             ggml_tensor * y  = ggml_ssm_conv(ctx, ct, ggml_reshape_2d(ctx, b.conv_dw_w, hp.enc_conv_kernel, d));
-            y                = ggml_reshape_3d(ctx, y, d, T, G);
+            y                = ggml_reshape_3d(ctx, y, d, T, R);
             if (b.conv_dw_b != nullptr) {
                 y = ggml_add(ctx, y, b.conv_dw_b);
             }
@@ -470,7 +478,7 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
             ggml_build_forward_expand(eg.graph, eg.block0);
             return eg;
         }
-        if (eg.ts != nullptr) {
+        if (eg.ts != nullptr && il >= fork) {
             x = eg.ts->after_block(il, x);
         }
         if (il == hp.ctc_layer) {

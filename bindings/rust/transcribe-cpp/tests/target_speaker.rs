@@ -36,7 +36,7 @@ fn defaults() {
     let o = TargetSpeakerOptions::default();
     assert_eq!((o.activity_frame_ms, o.start_sample), (80, 0));
     let s = TargetSpeaker::default();
-    assert!(s.activity.is_empty() && s.query.is_none());
+    assert!(s.activity.is_empty() && s.query.is_none() && s.neg_query.is_none());
 }
 
 /// Another family's model refuses every call instead of misreading it.
@@ -84,6 +84,7 @@ fn speakers(n: usize, frames: usize, query: &[f32]) -> Vec<TargetSpeaker> {
                 .map(|t| if (t / 9 + g) % 2 == 0 { 0.9 } else { 0.1 })
                 .collect(),
             query: (g % 2 == 1).then(|| query.to_vec()),
+            neg_query: None,
         })
         .collect()
 }
@@ -126,6 +127,7 @@ fn attach_enroll_run_detach() {
     model.attach_target_speaker(&sidecar, None).unwrap();
     let info = model.target_speaker_info().unwrap().unwrap();
     assert!(!info.variant.is_empty() && !info.profile.is_empty());
+    assert!([0, 4, 8, 12].contains(&info.fork_layer));
     assert_eq!(plain(&mut s), stock);
 
     let query = s.target_speaker_embedding(clip).unwrap();
@@ -152,6 +154,15 @@ fn attach_enroll_run_detach() {
             assert!(t.p > 0.0 && t.entropy >= 0.0 && t.margin >= 0.0);
         }
     }
+    // A negative counts only with a query and a sidecar trained for it.
+    let score = |r: &TargetSpeakerResult| r.presence_prob.to_bits();
+    let mut negative = rows.clone();
+    negative[0].neg_query = Some(query.clone());
+    let same = s.run_target_speakers(clip, &negative, &options).unwrap();
+    assert!(first.iter().map(score).eq(same.iter().map(score)));
+    negative[1].neg_query = Some(query.iter().rev().copied().collect());
+    let moved = s.run_target_speakers(clip, &negative, &options).unwrap();
+    assert_eq!(score(&moved[1]) != score(&first[1]), info.neg_enroll);
     let half = target_speaker_frames(24_000);
     let two = s
         .run_target_speakers(&pcm[24_000..48_000], &speakers(2, half, &query), &options)
@@ -226,6 +237,11 @@ fn bad_requests_and_cancel() {
     invalid(s.run_target_speakers(clip, &rows, &options));
     let mut rows = good.clone();
     rows[1].query = Some(vec![0.0; 767]);
+    invalid(s.run_target_speakers(clip, &rows, &options));
+    let mut rows = good.clone();
+    rows[1].neg_query = Some(vec![0.0; 767]);
+    invalid(s.run_target_speakers(clip, &rows, &options));
+    rows[1].neg_query = Some(vec![0.5; 768]);
     invalid(s.run_target_speakers(clip, &rows, &options));
     let mut rows = good.clone();
     rows[1].id = rows[0].id;
