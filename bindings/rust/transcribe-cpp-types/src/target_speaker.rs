@@ -89,6 +89,9 @@ pub struct TargetSpeakerResult {
     pub eos_hit: bool,
     /// The transcript hit the length limit and is incomplete.
     pub cap_hit: bool,
+    /// The transcript began to loop and was stopped there. The repeats are
+    /// dropped, and whatever this speaker said after them is missing.
+    pub loop_hit: bool,
 }
 
 impl TargetSpeakerResult {
@@ -103,6 +106,7 @@ impl TargetSpeakerResult {
             null_logit_margin_min: 0.0,
             eos_hit: false,
             cap_hit: false,
+            loop_hit: false,
         }
     }
 }

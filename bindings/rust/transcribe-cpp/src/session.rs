@@ -246,8 +246,9 @@ impl Session {
     /// speaker, 1 to 8 of them, with the sidecar attached to the model
     /// ([`Model::attach_target_speaker`]). Results come in the order of
     /// `speakers`. All or nothing: an error or a cancellation gives no
-    /// results, while a transcript that hit the length limit is returned with
-    /// [`TargetSpeakerResult::cap_hit`] set.
+    /// results, while a transcript that hit the length limit or began to loop
+    /// is returned with [`TargetSpeakerResult::cap_hit`] or
+    /// [`TargetSpeakerResult::loop_hit`] set.
     pub fn run_target_speakers(
         &mut self,
         pcm: &[f32],
@@ -307,6 +308,8 @@ impl Session {
                 out.null_logit_margin_min = row.null_logit_margin_min;
                 out.eos_hit = row.eos_hit;
                 out.cap_hit = row.cap_hit;
+                out.loop_hit =
+                    row.status == sys::transcribe_status::TRANSCRIBE_ERR_OUTPUT_REPETITION.0 as i32;
                 Ok(out)
             })
             .collect()

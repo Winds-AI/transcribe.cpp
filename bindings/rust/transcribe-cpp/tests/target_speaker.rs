@@ -141,7 +141,13 @@ fn attach_enroll_run_detach() {
     for r in &first {
         assert!((0.0..=1.0).contains(&r.presence_prob) && r.null_logit_margin.is_finite());
         assert!(r.null_logit_margin_min <= r.null_logit_margin);
-        assert_ne!(r.eos_hit, r.cap_hit);
+        assert_eq!(
+            [r.eos_hit, r.cap_hit, r.loop_hit]
+                .map(u8::from)
+                .iter()
+                .sum::<u8>(),
+            1
+        );
         for t in &r.transcript.tokens {
             assert!(t.p > 0.0 && t.entropy >= 0.0 && t.margin >= 0.0);
         }

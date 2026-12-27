@@ -110,11 +110,14 @@ chunk size.
 
 A greedy decode can also fall into repeating one phrase until the budget runs
 out. The greedy families (`canary`, `canary_qwen`, `cohere`, `funasr_nano`,
-`granite`, `moonshine`, `moonshine_streaming`, `moss`, `qwen3_asr`, `voxtral`)
+`granite`, `moonshine`, `moonshine_streaming`, `moss`, `qwen3_asr`, `voxtral`,
+`cohere_v2`)
 have some protection against this, so that you don't infinitely decode
 on sequences which are identical and are obviously looping.
-`cohere_v2` has none, because its reference greedy decode has none. A looping
-chunk runs to its 512-token cap and returns `TRANSCRIBE_ERR_OUTPUT_TRUNCATED`.
+`cohere_v2` also stops loops that drift instead of repeating verbatim: 64 to 256
+tokens in which every run of three tokens comes up 8 times on average. Its
+reference greedy decode has no such stop and runs a looping chunk to the
+512-token cap; `TRANSCRIBE_NO_REPETITION_GUARD=1` does the same here.
 
 ### 3. Soft window — warn and proceed
 

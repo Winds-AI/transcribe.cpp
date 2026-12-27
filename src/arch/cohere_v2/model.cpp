@@ -31,6 +31,7 @@
 #include "transcribe-log.h"
 #include "transcribe-mel.h"
 #include "transcribe-meta.h"
+#include "transcribe-repetition-guard.h"
 #include "transcribe-token-stats.h"
 #include "transcribe/cohere_v2.h"
 #include "ts_adapter.h"
@@ -926,8 +927,9 @@ struct StreamOut {
     std::vector<int32_t>                generated;  // without eos
     // Per generated token, when requested (DecodeRequest::token_stats).
     std::vector<transcribe::TokenStats> stats;
-    bool                                eos       = false;
-    bool                                truncated = false;
+    bool                                eos  = false;
+    // transcribe::DecodeStop: why the row ended without eos.
+    char                                stop = transcribe::k_stop_eos;
     // The prefill's logits at the prompt's language slot (row P-2, which
     // predicts it) over hp.prompt_language_ids, when requested.
     std::vector<float>                  lang_scores;
@@ -983,13 +985,15 @@ KvCache * ensure_cache(CohereV2Session * s,
 }
 
 // Runs the prompt prefill and greedy steps for every stream (encs[i] ->
-// cache i). Stops a stream at eos or when its sequence reaches req.cap
-// (truncated). Polls cancellation between steps; on abort returns
-// TRANSCRIBE_ERR_ABORTED with the tokens generated so far in `outs`.
+// cache i). Stops a stream at eos, when its sequence reaches req.cap, or when
+// it starts to loop (transcribe-repetition-guard.h, with the bar for drifting
+// loops). StreamOut::stop says which. Polls cancellation between steps; on
+// abort returns TRANSCRIBE_ERR_ABORTED with the tokens generated so far in
+// `outs`.
 //
-// No repetition stop (transcribe::stop_on_repetition): the reference
-// generate() has none, and parity comes first; a looping transcript runs to
-// the cap and is reported as truncated.
+// The reference generate() has no such stop and runs a loop to the cap;
+// TRANSCRIBE_NO_REPETITION_GUARD=1 does the same. Output that never loops is
+// the same either way.
 transcribe_status decode_streams(CohereV2Session *                    s,
                                  CohereV2Model *                      m,
                                  const std::vector<const Encoded *> & encs,
@@ -1175,7 +1179,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
     for (int b = 0; b < B; ++b) {
         if (!outs[b].eos) {
             if (P + 1 >= req.cap) {
-                outs[b].truncated = true;  // the sequence is full without eos
+                outs[b].stop = transcribe::k_stop_budget;  // the sequence is full without eos
             } else {
                 active.push_back(b);
             }
@@ -1292,13 +1296,20 @@ transcribe_status decode_streams(CohereV2Session *                    s,
                 outs[b].eos = true;
                 continue;
             }
-            outs[b].generated.push_back(am[i]);
+            auto & gen = outs[b].generated;
+            gen.push_back(am[i]);
             push_stats(dg, b, i);
-            if (cur_len >= req.cap) {
-                outs[b].truncated = true;
+            if (transcribe::stop_on_drifting_repetition(gen, kTag)) {
+                outs[b].stop = transcribe::k_stop_repetition;
+            } else if (cur_len >= req.cap) {
+                outs[b].stop = transcribe::k_stop_budget;
+                transcribe::trim_repetition_at_budget_stop(gen, kTag);
+            } else {
+                still.push_back(b);
                 continue;
             }
-            still.push_back(b);
+            // The guard may have dropped repeats: keep one score per token.
+            outs[b].stats.resize(std::min(outs[b].stats.size(), gen.size()));
         }
         active.swap(still);
     }
@@ -1341,7 +1352,7 @@ struct PieceResult {
     std::vector<AlignedWord>                    words;  // frames relative to the piece
     std::string                                 align_error;
     int                                         n_mel_valid = 0;
-    bool                                        truncated   = false;
+    char                                        stop        = transcribe::k_stop_eos;  // StreamOut::stop
     // Token rows of `text` (RunConfig::want_tokens), specials left out;
     // word_index is into `words`, -1 when the token's word is not timed.
     std::vector<transcribe_session::TokenEntry> tokens;
@@ -1641,8 +1652,8 @@ transcribe_status transcribe_one(CohereV2Session * s,
             report_language(hp, outs[0].lang_scores, *s);
         }
         if (!outs.empty()) {
-            pr.text      = m->text.decode(outs[0].generated.data(), outs[0].generated.size());
-            pr.truncated = outs[0].truncated;
+            pr.text = m->text.decode(outs[0].generated.data(), outs[0].generated.size());
+            pr.stop = outs[0].stop;
             set_tokens(m->text, outs[0], pr);
         }
         if (st == TRANSCRIBE_OK && rc.want_words()) {
@@ -1669,7 +1680,9 @@ transcribe_status transcribe_one(CohereV2Session * s,
         return err;
     }
     for (const auto & p : pieces) {
-        if (p.truncated) {
+        if (p.stop == transcribe::k_stop_repetition) {
+            s->mark_repetition_stop();  // logged when it stopped
+        } else if (p.stop == transcribe::k_stop_budget) {
             s->was_truncated = true;
             log_msg(TRANSCRIBE_LOG_LEVEL_WARN,
                     "%s: output truncated at the %d-token sequence cap before end-of-text; transcript may be "
@@ -1853,7 +1866,7 @@ transcribe_status run_batch(transcribe_session *          session,
             PieceResult pr;
             pr.n_mel_valid = encs[b].n_mel_valid;
             pr.text        = m->text.decode(outs[i].generated.data(), outs[i].generated.size());
-            pr.truncated   = outs[i].truncated;
+            pr.stop        = outs[i].stop;
             set_tokens(m->text, outs[i], pr);
             if (st == TRANSCRIBE_OK && rc.want_words()) {
                 align_piece(m, urc[i], encs[b], false, pr);
@@ -1873,11 +1886,17 @@ transcribe_status run_batch(transcribe_session *          session,
             } else if (st != TRANSCRIBE_OK) {
                 rs.status     = st;
                 rs.has_result = false;
-            } else if (pieces[0].truncated) {
-                rs.status = TRANSCRIBE_ERR_OUTPUT_TRUNCATED;
+            } else if (pieces[0].stop != transcribe::k_stop_eos) {
+                rs.status = transcribe::decode_stop_status(pieces[0].stop);
                 any_trunc = true;
-                log_msg(TRANSCRIBE_LOG_LEVEL_WARN,
-                        "%s: utterance %d truncated at the %d-token sequence cap before end-of-text", kTag, b, rc.cap);
+                if (pieces[0].stop == transcribe::k_stop_budget) {
+                    log_msg(TRANSCRIBE_LOG_LEVEL_WARN,
+                            "%s: utterance %d truncated at the %d-token sequence cap before end-of-text", kTag, b,
+                            rc.cap);
+                } else {
+                    log_msg(TRANSCRIBE_LOG_LEVEL_WARN, "%s: utterance %d stopped in a loop before end-of-text", kTag,
+                            b);
+                }
             }
             done[b] = 1;
         }
@@ -1913,7 +1932,7 @@ transcribe_status run_batch(transcribe_session *          session,
         s->was_truncated         = false;
         s->stopped_on_repetition = false;
         const auto st = transcribe_one(s, m, pcm[b], static_cast<size_t>(n_samples[b]), rc, /*allow_dumps=*/false);
-        any_trunc     = any_trunc || st == TRANSCRIBE_ERR_OUTPUT_TRUNCATED;
+        any_trunc     = any_trunc || st == TRANSCRIBE_ERR_OUTPUT_TRUNCATED || st == TRANSCRIBE_ERR_OUTPUT_REPETITION;
         if (st == TRANSCRIBE_OK || s->has_result) {
             results[b] = s->capture_result(st);
         } else {
@@ -2299,7 +2318,7 @@ transcribe_status ts_run(transcribe_session * session, const transcribe_cohere_v
         PieceResult &            pr = pieces[0];
         pr.n_mel_valid              = encs[g].n_mel_valid;
         pr.text                     = m->text.decode(outs[g].generated.data(), outs[g].generated.size());
-        pr.truncated                = outs[g].truncated;
+        pr.stop                     = outs[g].stop;
         set_tokens(m->text, outs[g], pr);
         if (rc.want_words()) {
             align_piece(m, rc, encs[g], false, pr);
@@ -2320,8 +2339,8 @@ transcribe_status ts_run(transcribe_session * session, const transcribe_cohere_v
         rs.t_mel_us    = encs[g].mel_us;
         rs.t_encode_us = encs[g].enc_us;
         rs.t_decode_us = dper;
-        rs.status      = outs[g].truncated ? TRANSCRIBE_ERR_OUTPUT_TRUNCATED : TRANSCRIBE_OK;
-        any_trunc      = any_trunc || outs[g].truncated;
+        rs.status      = transcribe::decode_stop_status(outs[g].stop);
+        any_trunc      = any_trunc || outs[g].stop != transcribe::k_stop_eos;
 
         auto & row        = rows[g];
         row.id            = ids[g];
@@ -2333,7 +2352,7 @@ transcribe_status ts_run(transcribe_session * session, const transcribe_cohere_v
         row.null_logit_margin     = static_cast<float>(sum / static_cast<double>(outs[g].null_margin.size()));
         row.null_logit_margin_min = *std::min_element(outs[g].null_margin.begin(), outs[g].null_margin.end());
         row.eos                   = outs[g].eos;
-        row.cap                   = outs[g].truncated;
+        row.cap                   = outs[g].stop == transcribe::k_stop_budget;
         if (rc.dump >= DumpLevel::Decoder && !outs[g].generated.empty()) {
             const std::vector<float> gen(outs[g].generated.begin(), outs[g].generated.end());  // specials included
             const long long          n = static_cast<long long>(gen.size());

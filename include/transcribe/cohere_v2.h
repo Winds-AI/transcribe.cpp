@@ -87,7 +87,10 @@ struct transcribe_cohere_v2_ts_params {
 struct transcribe_cohere_v2_ts_row {
     uint64_t struct_size;
     int32_t  row_id;
-    /* TRANSCRIBE_OK, or TRANSCRIBE_ERR_OUTPUT_TRUNCATED when cap_hit. */
+    /* TRANSCRIBE_OK; TRANSCRIBE_ERR_OUTPUT_TRUNCATED when cap_hit; or
+     * TRANSCRIBE_ERR_OUTPUT_REPETITION when the transcript began to loop. The
+     * loop's repeats are then dropped, whatever this speaker said after it is
+     * missing, and neither eos_hit nor cap_hit is set. */
     int32_t  status;
     /* The presence head's probability that this speaker talks in the clip.
      * A trained score, not a decision: the caller picks the threshold. */

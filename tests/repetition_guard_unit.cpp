@@ -59,6 +59,33 @@ Decoded decode(const std::vector<int32_t> & stream) {
     return d;
 }
 
+// The same with the guard for loops that drift.
+Decoded decode_drifting(const std::vector<int32_t> & stream) {
+    Decoded d;
+    for (size_t i = 0; i < stream.size(); ++i) {
+        d.ids.push_back(stream[i]);
+        if (transcribe::stop_on_drifting_repetition(d.ids, "repetition_guard_unit")) {
+            d.stopped_at = static_cast<int>(i + 1);
+            return d;
+        }
+    }
+    return d;
+}
+
+int drifting(const std::vector<int32_t> & ids) {
+    return transcribe::drifting_tail(ids.data(), static_cast<int>(ids.size()));
+}
+
+// `n` tokens drawn from `kinds` different ones, never settling into a period.
+std::vector<int32_t> shuffled(int n, int kinds, uint32_t seed) {
+    std::vector<int32_t> out;
+    for (int i = 0; i < n; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        out.push_back(static_cast<int32_t>((seed >> 16) % static_cast<uint32_t>(kinds)));
+    }
+    return out;
+}
+
 int tail_block(const std::vector<int32_t> & ids) {
     return transcribe::repeating_tail_block(ids.data(), static_cast<int>(ids.size()));
 }
@@ -139,6 +166,31 @@ int main(void) {
         expect("trim of block 0 is a no-op", transcribe::trim_repeating_tail(ids.data(), 70, 0) == 70);
     }
 
+    // Loops that drift: each run of three tokens comes up 8 times on average.
+    expect("drift: empty and short are not a loop", drifting({}) == 0 && drifting(repeat({ 7 }, 63)) == 0);
+    expect("drift: distinct tokens are not a loop", drifting(seq(1, 300)) == 0);
+    expect("drift: 1-token block x64 is a loop", drifting(repeat({ 7 }, 64)) == 64);
+    expect("drift: 8-token block x7 is not a loop", drifting(repeat(seq(1, 8), 7)) == 0);
+    expect("drift: 8-token block x8 is a loop", drifting(repeat(seq(1, 8), 8)) == 64);
+    expect("drift: 20-token block x7 is not a loop", drifting(repeat(seq(1, 20), 7)) == 0);
+    expect("drift: 20-token block x8 and a bit is a loop", drifting(repeat(seq(1, 20), 9)) == 160);
+    expect("drift: 32-token block x8 is a loop", drifting(repeat(seq(1, 32), 9)) == 256);
+    expect("drift: 33-token block is past the limit", drifting(repeat(seq(1, 33), 20)) == 0);
+    expect("drift: random digits are not a loop", drifting(shuffled(400, 10, 1)) == 0);
+    expect("drift: a 4-letter alphabet at random is not a loop", drifting(shuffled(400, 4, 2)) == 0);
+    {
+        // A broken last copy hides a loop from the verbatim bar, not from this one.
+        const std::vector<int32_t> ids = cat(repeat(seq(1, 4), 24), { 1, 2, 4, 1 });
+        expect("a broken copy hides a loop from the verbatim bar", tail_block(ids) == 0);
+        expect("a broken copy does not hide it from the drift bar", drifting(ids) > 0);
+    }
+    {
+        const std::vector<int32_t> ids = cat(prefix, repeat(seq(1, 5), 12));
+        const int                  n   = static_cast<int>(ids.size());
+        expect("drift: trim keeps prefix + one copy", transcribe::trim_drifting_tail(ids.data(), n, n) == 15);
+        expect("drift: trim keeps a tail without repeats", transcribe::trim_drifting_tail(prefix.data(), 10, 10) == 10);
+    }
+
     // Stop reasons reported by the batched step loops.
     expect("eos row is OK", transcribe::decode_stop_status(transcribe::k_stop_eos) == TRANSCRIBE_OK);
     expect("budget row is OUTPUT_TRUNCATED",
@@ -205,6 +257,50 @@ int main(void) {
         const Decoded d = decode(repeat({ 5 }, 100));
         expect("1-token loop stops at 64", d.stopped_at == 64);
         expect("1-token loop keeps one token", d.ids == std::vector<int32_t>{ 5 });
+    }
+
+    // Drifting loops, in the shapes cohere_v2 has produced.
+    {
+        // "make it to make it make it to make it to ...": a token dropped now and then.
+        const std::vector<int32_t> dropped = shuffled(120, 5, 3);
+        std::vector<int32_t>       loop;
+        for (int i = 0; i < 120; ++i) {
+            loop.insert(loop.end(), { 1, 2 });
+            if (i < 3 || dropped[static_cast<size_t>(i)] != 0) {
+                loop.push_back(3);
+            }
+        }
+        const Decoded v = decode(cat(prefix, loop)), d = decode_drifting(cat(prefix, loop));
+        expect("dropped tokens escape the verbatim bar", v.stopped_at == -1);
+        expect("dropped tokens stop on the drift bar", d.stopped_at > 0 && d.stopped_at <= 10 + 64);
+        expect("dropped tokens keep prefix + one round", d.ids == cat(prefix, { 1, 2, 3 }));
+    }
+    {
+        // One cycle sliding into the next before either is long enough.
+        const std::vector<int32_t> loop = cat(cat(repeat({ 1 }, 30), repeat({ 1, 2 }, 14)), repeat({ 2, 3, 3 }, 20));
+        const Decoded              v = decode(cat(prefix, loop)), d = decode_drifting(cat(prefix, loop));
+        expect("a sliding cycle escapes the verbatim bar", v.stopped_at == -1);
+        // Nine runs of three in all, so 72 tokens.
+        expect("a sliding cycle stops on the drift bar", d.stopped_at == 10 + 72);
+        expect("a sliding cycle keeps prefix + one token", d.ids == cat(prefix, { 1 }));
+    }
+    {
+        // Whatever the verbatim bar stops, this one stops no later.
+        bool no_later = true;
+        for (int block : { 1, 2, 5, 10, 20, 27, 30, 48, 100, 128 }) {
+            const auto stream = cat(prefix, repeat(seq(1, block), 70));
+            const int  a = decode(stream).stopped_at, b = decode_drifting(stream).stopped_at;
+            no_later = no_later && a > 0 && b > 0 && b <= a;
+        }
+        expect("the drift guard stops every verbatim loop, no later", no_later);
+    }
+    {
+        // The emphatic, sung and quoted repeats from above, one after another.
+        const std::vector<int32_t> stream =
+            cat(cat(cat(prefix, repeat({ 42, 43 }, 6)), cat(seq(2000, 20), repeat(seq(1, 12), 7))),
+                cat(seq(3000, 40), cat(repeat(seq(1, 40), 4), seq(4000, 40))));
+        const Decoded d = decode_drifting(stream);
+        expect("drift guard keeps emphatic, sung and quoted repeats", d.stopped_at == -1 && d.ids == stream);
     }
 
     // At a budget stop, a shorter repeating tail is dropped; anything below

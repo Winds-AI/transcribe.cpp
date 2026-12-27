@@ -351,7 +351,9 @@ Implementation: `src/arch/cohere_v2/` (forward map:
   Input contract: no hard input limit (`max_audio_ms = 0`); per-piece
   output cap 512 tokens including the prompt
   (TRANSCRIBE_ERR_OUTPUT_TRUNCATED with partial text); n_ctx only lowers it;
-  no repetition stop (the reference has none); audio shorter than 2 hops ->
+  a looping piece stops early with TRANSCRIBE_ERR_OUTPUT_REPETITION and its
+  repeats dropped (the reference has no such stop;
+  TRANSCRIBE_NO_REPETITION_GUARD=1 for parity); audio shorter than 2 hops ->
   INVALID_ARG; allocation failures -> OOM.
 - Validation: `uv run scripts/validate.py cpp|compare|mel --family cohere_v2
   --variant cohere-transcribe-2.0-nano` (the `diagnostic` jfk-bf16 case is

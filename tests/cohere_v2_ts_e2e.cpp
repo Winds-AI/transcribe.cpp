@@ -268,6 +268,21 @@ void refused_requests(transcribe_session *       s,
     refuse(TRANSCRIBE_ERR_BAD_STRUCT_SIZE, [](Request & r) { r.p.struct_size = 0; });
 }
 
+// A row ends in exactly one way, and its status says which. (An untrained
+// sidecar can loop, so all three happen here.)
+bool ended_once(const transcribe_cohere_v2_ts_row & r) {
+    switch (r.status) {
+        case TRANSCRIBE_OK:
+            return r.eos_hit && !r.cap_hit;
+        case TRANSCRIBE_ERR_OUTPUT_TRUNCATED:
+            return !r.eos_hit && r.cap_hit;
+        case TRANSCRIBE_ERR_OUTPUT_REPETITION:
+            return !r.eos_hit && !r.cap_hit;
+        default:
+            return false;
+    }
+}
+
 // Every row of a finished group of G is complete and in its place.
 void check_group(const transcribe_session * s, const Request & r, int G) {
     CHECK(transcribe_batch_n_results(s) == G);
@@ -277,8 +292,7 @@ void check_group(const transcribe_session * s, const Request & r, int G) {
         CHECK(row.presence_prob >= 0.0f && row.presence_prob <= 1.0f);
         CHECK(std::isfinite(row.null_logit_margin) && std::isfinite(row.null_logit_margin_min));
         CHECK(row.null_logit_margin_min <= row.null_logit_margin);
-        CHECK(row.eos_hit != row.cap_hit);
-        CHECK(row.status == (row.cap_hit ? TRANSCRIBE_ERR_OUTPUT_TRUNCATED : TRANSCRIBE_OK));
+        CHECK(ended_once(row));
         CHECK(transcribe_batch_status(s, g) == row.status);
     }
     transcribe_cohere_v2_ts_row none;
@@ -454,8 +468,7 @@ int main() {
         const auto r = row_of(s, g);
         CHECK(r.row_id == 1000 - 7 * g);
         CHECK(r.presence_prob >= 0.0f && r.presence_prob <= 1.0f && std::isfinite(r.null_logit_margin));
-        CHECK(r.eos_hit != r.cap_hit);
-        CHECK(r.status == (r.cap_hit ? TRANSCRIBE_ERR_OUTPUT_TRUNCATED : TRANSCRIBE_OK));
+        CHECK(ended_once(r));
         CHECK(transcribe_batch_status(s, g) == r.status);
     }
     transcribe_cohere_v2_ts_row none;

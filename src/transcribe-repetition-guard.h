@@ -78,6 +78,60 @@ inline int trim_repeating_tail(const int32_t * ids, int n, int block) {
     return n;
 }
 
+// Loops that drift. A loop need not repeat verbatim: it can drop a token now and
+// then ("make it to make it make it to make it") or slide from one cycle into
+// the next, and the blocks above match late or never. Such a tail lacks variety,
+// so this bar counts its distinct runs of three tokens: a tail is a loop when
+// each of them comes up `copies` times on average. Exact loops qualify too. The
+// numbers are k_stop_bar's, and other text is nowhere near them: over 64,000
+// tokens of transcripts without a loop, short stutters included, the
+// lowest-variety 64 tokens still held 31 distinct runs. A loop holds at most 8.
+struct DriftBar {
+    int min_tokens;  // shortest tail looked at
+    int max_tokens;  // longest tail looked at
+    int copies;      // average copies of each run of three
+};
+
+constexpr DriftBar k_drift_bar = { 64, 256, 8 };
+
+// Length of the shortest tail of ids[0, n) that is a loop under k_drift_bar, or
+// 0. Gives up at the first run too many, so ordinary text costs a few dozen
+// comparisons of short lists.
+inline int drifting_tail(const int32_t * ids, int n) {
+    constexpr int   k_max_runs = k_drift_bar.max_tokens / k_drift_bar.copies;
+    const int32_t * runs[k_max_runs];
+    int             n_runs = 0;
+    for (int len = 3; len <= std::min(n, k_drift_bar.max_tokens); ++len) {
+        const int32_t * run  = ids + n - len;
+        const auto      same = [run](const int32_t * r) {
+            return std::equal(r, r + 3, run);
+        };
+        if (std::none_of(runs, runs + n_runs, same)) {
+            if (n_runs == k_max_runs) {
+                return 0;
+            }
+            runs[n_runs++] = run;
+        }
+        if (len >= k_drift_bar.min_tokens && n_runs * k_drift_bar.copies <= len) {
+            return len;
+        }
+    }
+    return 0;
+}
+
+// Length of ids[0, n) with the loop in its last `len` tokens cut after the
+// first round: where a run of three tokens first comes back.
+inline int trim_drifting_tail(const int32_t * ids, int n, int len) {
+    for (int i = n - len + 1; i + 3 <= n; ++i) {
+        for (int j = n - len; j < i; ++j) {
+            if (std::equal(ids + i, ids + i + 3, ids + j)) {
+                return i;
+            }
+        }
+    }
+    return n;
+}
+
 // TRANSCRIBE_NO_REPETITION_GUARD=1 turns the guard off (reference parity).
 inline bool repetition_guard_enabled() {
     static const bool enabled = !env::flag("TRANSCRIBE_NO_REPETITION_GUARD");
@@ -105,6 +159,27 @@ inline bool stop_on_repetition(std::vector<int32_t> & ids,
             "%s: output began repeating a %d-token block; decode stopped with the repeats dropped (%d tokens "
             "kept). The transcript may be incomplete.",
             who, block, static_cast<int>(ids.size()));
+    return true;
+}
+
+// stop_on_repetition for decoders whose loops drift: the verbatim bar first,
+// then k_drift_bar.
+inline bool stop_on_drifting_repetition(std::vector<int32_t> & ids,
+                                        const char *           who,
+                                        transcribe_log_level   level = TRANSCRIBE_LOG_LEVEL_WARN) {
+    if (stop_on_repetition(ids, who, level)) {
+        return true;
+    }
+    const int n   = static_cast<int>(ids.size());
+    const int len = repetition_guard_enabled() ? drifting_tail(ids.data(), n) : 0;
+    if (len == 0) {
+        return false;
+    }
+    ids.resize(static_cast<size_t>(trim_drifting_tail(ids.data(), n, len)));
+    log_msg(level,
+            "%s: the last %d tokens of the output were a loop; decode stopped with the repeats dropped (%d tokens "
+            "kept). The transcript may be incomplete.",
+            who, len, static_cast<int>(ids.size()));
     return true;
 }
 
