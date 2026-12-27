@@ -287,6 +287,12 @@ CPU path: BF16 / F16 weights are upcast to F32 at load (exact; F16 scores
 identically to BF16), quantized types run natively. Q8_0 holds DER on CPU and
 uses ~2.8x less RAM than the F32 upcast (266 vs 732 MB peak RSS on M4 Max).
 
+Fine-tunes: the converter writes an F32 reference when a checkpoint is not
+BF16-exact, and Q8_0 is made from that. Do not round it to BF16 first. In two
+fine-tunes of this model the rounding error was 66% and 72% of the size of the
+trained change, and it moved DER on a noisy reverberant call from 33.4% to
+46.3%. Q8_0 made from the F32 reference gave 33.7%.
+
 DER / JER (%), forced-alignment RTTMs, collar 0, overlap scored, onset/offset 0.5.
 very_high_latency on CPU (Apple arm64); low_latency on CUDA (L40S).
 "moved" = meetings whose DER moved >= 1pp / >= 3pp vs BF16 on the same backend

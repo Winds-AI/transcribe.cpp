@@ -24,9 +24,14 @@ Dropped (never used by the inference forward):
     sortformer_modules.hidden_to_spks.*  legacy 384-in head, never called
     sortformer_modules.activity_head.*   training-only auxiliary head
 
-Reference dtype is BF16: the .nemo state_dict is all bfloat16. NeMo's
-restore_from hands back fp32 tensors, so every tensor is checked to be
-BF16-exact before it is written. Storage follows reference_dtype_for:
+Reference dtype of NVIDIA's checkpoint is BF16: its state_dict is all
+bfloat16. NeMo's restore_from hands back fp32 tensors, so every tensor is
+checked to be BF16-exact. A checkpoint that is not, such as a fine-tune
+trained or averaged in fp32, is written with an F32 reference instead. Do not
+round one to BF16: a fine-tune can move its weights by less than a BF16 step,
+so rounding undoes much of the training. Quantize from the F32 file.
+
+Storage of a BF16 reference follows reference_dtype_for:
   - Linear weights                         -> BF16 (lossless)
   - biases, LayerNorms, sil_emb, frontend  -> F32  (lossless upcast)
   - diar.upsample.conv.weight              -> F16  (the loader has no BF16
@@ -67,9 +72,11 @@ from lib.gguf_common import (  # noqa: E402
     slug_from_repo_id,
 )
 
-REFERENCE_TYPE = GGMLQuantizationType.BF16
-REFERENCE_DTYPE_LABEL = "BF16"
-REFERENCE_FILE_TYPE = LlamaFileType.MOSTLY_BF16
+# reference label -> tensor type, file type
+REFERENCES = {
+    "BF16": (GGMLQuantizationType.BF16, LlamaFileType.MOSTLY_BF16),
+    "F32":  (GGMLQuantizationType.F32, LlamaFileType.ALL_F32),
+}
 
 ARCH = "nemotron3_diar"
 
@@ -126,18 +133,28 @@ EXPECTED_UNUSED_PREFIXES = (
 )
 
 
-def _to_fp32_bf16_exact(name: str, t) -> np.ndarray:
+def _to_fp32(name: str, t) -> np.ndarray:
     import torch
     if not isinstance(t, torch.Tensor):
         raise TypeError(f"{name}: expected torch.Tensor, got {type(t).__name__}")
-    t = t.detach().cpu()
-    if not torch.equal(t.float(), t.to(torch.bfloat16).float()):
-        raise ValueError(f"{name}: not BF16-exact; the .nemo is expected to be all bfloat16")
-    return np.ascontiguousarray(t.float().numpy())
+    return np.ascontiguousarray(t.detach().cpu().float().numpy())
 
 
-def _add(writer, name: str, arr: np.ndarray, counts: dict[str, int]) -> None:
-    ggml_type = reference_dtype_for(name, REFERENCE_TYPE)
+def _reference_label(sd: dict) -> str:
+    """BF16 when rounding the tensors the GGUF keeps to BF16 changes nothing, else F32."""
+    import torch
+    lossy = [
+        name for name, t in sd.items()
+        if not name.startswith(EXPECTED_UNUSED_PREFIXES)
+        and not torch.equal(t.float(), t.to(torch.bfloat16).float())
+    ]
+    if lossy:
+        print(f"{len(lossy)} tensors are not BF16-exact, e.g. {lossy[0]}")
+    return "F32" if lossy else "BF16"
+
+
+def _add(writer, name: str, arr: np.ndarray, reference_type: GGMLQuantizationType, counts: dict[str, int]) -> None:
+    ggml_type = reference_dtype_for(name, reference_type)
     data, out_type = encode_for_gguf(arr, ggml_type)
     writer.add_tensor(name, data, raw_dtype=out_type)
     counts[out_type.name] = counts.get(out_type.name, 0) + 1
@@ -150,17 +167,24 @@ def _resolve_nemo(model_spec: str, revision: str | None) -> str:
     return hf_hub_download(model_spec, "Nemotron-3-Diarization.nemo", revision=revision)
 
 
-def convert(model_spec: str, out_path: Path, repo_id: str | None = None, revision: str | None = None) -> None:
+def convert(model_spec: str, out_path: Path | None, repo_id: str | None = None, revision: str | None = None) -> None:
     from omegaconf import OmegaConf
     from nemo.collections.asr.models import SortformerEncLabelModel
 
-    print(f"Output dtype: {REFERENCE_DTYPE_LABEL} (source/reference dtype)")
     nemo_path = _resolve_nemo(model_spec, revision)
     model = SortformerEncLabelModel.restore_from(restore_path=nemo_path, map_location="cpu", strict=False)
     model.eval()
     cfg = OmegaConf.to_container(model.cfg, resolve=True)
     sd = model.state_dict()
     sd_keys = set(sd)
+
+    label = _reference_label(sd)
+    reference_type, reference_file_type = REFERENCES[label]
+    print(f"Output dtype: {label} (source/reference dtype)")
+    if out_path is None:
+        slug = slug_from_repo_id(repo_id)
+        out_path = Path("models") / slug / gguf_name(slug, label)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
 
     enc = cfg["encoder"]
     pre = cfg["preprocessor"]
@@ -185,7 +209,7 @@ def convert(model_spec: str, out_path: Path, repo_id: str | None = None, revisio
         name="Nemotron 3 Diarization",
         basename="nemotron3-diar",
         size_label="100M",
-        file_type=REFERENCE_FILE_TYPE,
+        file_type=reference_file_type,
         languages=["en"],
         author="NVIDIA",
         organization="nvidia",
@@ -263,10 +287,10 @@ def convert(model_spec: str, out_path: Path, repo_id: str | None = None, revisio
     def emit(src: str, dst: str):
         if src not in sd:
             raise KeyError(f"missing expected tensor: {src}")
-        arr = _to_fp32_bf16_exact(src, sd[src])
+        arr = _to_fp32(src, sd[src])
         if dst == "frontend.mel_filterbank" and arr.ndim == 3:
             arr = np.ascontiguousarray(arr[0])  # [1, 128, 257] -> [128, 257]
-        _add(writer, dst, arr, counts)
+        _add(writer, dst, arr, reference_type, counts)
         used.add(src)
 
     for src, dst in FRONTEND_TABLE + ENCODER_TABLE:
@@ -300,15 +324,9 @@ def main() -> int:
     args = ap.parse_args()
 
     repo_id = args.repo_id or (args.model if "/" in args.model and not Path(args.model).exists() else None)
-    if args.out:
-        out_path = Path(args.out)
-    else:
-        if not repo_id:
-            raise SystemExit("error: pass --repo-id (or a HF repo id) so the output slug can be derived")
-        slug = slug_from_repo_id(repo_id)
-        out_path = Path("models") / slug / gguf_name(slug, REFERENCE_DTYPE_LABEL)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    convert(args.model, out_path, repo_id=repo_id, revision=args.revision)
+    if not args.out and not repo_id:
+        raise SystemExit("error: pass --repo-id (or a HF repo id) so the output slug can be derived")
+    convert(args.model, Path(args.out) if args.out else None, repo_id=repo_id, revision=args.revision)
     return 0
 
 
