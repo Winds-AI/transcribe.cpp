@@ -2112,6 +2112,7 @@ extern "C" transcribe_status transcribe_get_word(const struct transcribe_session
     staged.n_tokens    = w.n_tokens;
     staged.text        = w.text.c_str();
     staged.align_p     = w.align_p;
+    staged.estimated   = w.estimated;
     copy_out_prefix(out, &staged, caller_size, sizeof(staged));
     return TRANSCRIBE_OK;
 }
@@ -2363,6 +2364,7 @@ extern "C" transcribe_status transcribe_batch_get_word(const struct transcribe_s
     staged.n_tokens    = w.n_tokens;
     staged.text        = w.text.c_str();
     staged.align_p     = w.align_p;
+    staged.estimated   = w.estimated;
     copy_out_prefix(out, &staged, caller_size, sizeof(staged));
     return TRANSCRIBE_OK;
 }

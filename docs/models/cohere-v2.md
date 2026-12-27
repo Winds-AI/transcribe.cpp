@@ -89,7 +89,9 @@ Long audio is split internally (see [Long-form audio](#long-form-audio)).
   natural speech piece (at most 35 s) comes close to it.
 - There is no repetition stop. The upstream greedy decode has none, so the
   port does not add one. A piece that starts looping runs to the 512-token cap
-  and returns `OUTPUT_TRUNCATED`.
+  and returns `OUTPUT_TRUNCATED`. Such a text is usually too long to align with
+  its audio. The words before the loop keep usable times, but the times of the
+  whole piece are estimates, and its words say so (`transcribe_word.estimated`).
 - Audio shorter than two frame hops (320 samples, 20 ms) is rejected with
   `TRANSCRIBE_ERR_INVALID_ARG`. A trailing long-form sliver that short is
   skipped with a `WARN`.

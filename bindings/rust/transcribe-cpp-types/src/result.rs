@@ -109,6 +109,9 @@ pub struct Word {
         serde(default = "nan", deserialize_with = "nan_from_null")
     )]
     pub align_p: f32,
+    /// `t0_ms` and `t1_ms` are estimates: the text could not be aligned with the
+    /// audio, usually because the decoder fell into a loop after some real words.
+    pub estimated: bool,
 }
 
 /// One token row. `p` is a per-token confidence hint (NaN when the family

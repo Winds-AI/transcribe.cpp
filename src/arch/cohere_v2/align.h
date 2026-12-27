@@ -17,9 +17,14 @@
 //   5. `_place_word_boundaries` (window, penalty, min duration; its exact tie
 //      rules) places every start/end on the 10 ms spectrogram frames.
 //
-// Error semantics follow the reference: pieces outside the CTC vocabulary, too
-// few frames for the labels (len(labels) + adjacent repeats), or an infeasible
-// placement give an error and NO words for the row.
+// `error` follows the reference: pieces outside the CTC vocabulary, too few
+// frames for the labels (len(labels) + adjacent repeats), or an infeasible
+// placement. The reference then has NO words for the row. In the last two cases
+// this port still returns every word, with `estimated` times: text too long for
+// its audio is nearly always real speech that ran into a decoder loop, and the
+// speech must not vanish with the loop. Step 2 then runs on a finer time grid
+// (each CTC frame split into equal slots, enough for all labels), which leaves
+// the words the audio supports at their place, and step 5 is skipped.
 //
 // The CTC model (vocabulary, token -> label map) and the text side (word
 // grouping, normalization, re-tokenization) live in text.h; this file is pure
@@ -56,8 +61,9 @@ struct AlignedWord {
     std::string text;
     int         start_frame = 0;
     int         end_frame   = 0;
-    int         source      = 0;     // index of its CtcWord
-    float       align_p     = 0.0f;  // mean CTC probability of its labels against blank, on their frames
+    int         source      = 0;      // index of its CtcWord
+    float       align_p     = 0.0f;   // mean CTC probability of its labels against blank, on their frames
+    bool        estimated   = false;  // the row had no reference alignment (AlignOutput::error); times are a guess
 };
 
 // One run of identical non-blank labels on the forced-alignment path
@@ -71,8 +77,9 @@ struct CtcSpan {
 
 struct AlignOutput {
     std::vector<AlignedWord> words;
-    // Empty = no error. Otherwise why words are missing (reference wording
-    // is not reproduced; only presence matters).
+    // Empty = no error. Otherwise why the reference has no words here
+    // (its wording is not reproduced; only presence matters); `words` is then
+    // empty or all `estimated`.
     std::string              error;
 
     // Debug intermediates (validation dumps): forced-alignment path and

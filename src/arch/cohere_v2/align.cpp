@@ -609,6 +609,33 @@ bool place_word_boundaries(const double *                           start_scores
 
 }  // namespace detail
 
+namespace {
+
+// How much finer than strictly needed the fallback grid is: a loop of N labels
+// can then shrink to 1/8 of the row, and the words before it keep their place.
+constexpr int kSlotSlack = 8;
+
+// Times without the boundary head: the anchors as they are, moved just enough
+// for every word to last a frame, in order, inside the row. (With more words
+// than frames the first ones collapse to empty spans at 0.)
+std::vector<std::pair<int, int>> estimate_boundaries(std::vector<std::pair<int, int>> spans, int n_mel_valid) {
+    int from = 0;
+    for (auto & s : spans) {
+        s.first  = std::max(s.first, from);
+        s.second = std::max(s.second, s.first + 1);
+        from     = s.second;
+    }
+    int to = n_mel_valid;
+    for (auto s = spans.rbegin(); s != spans.rend(); ++s) {
+        s->second = std::min(s->second, to);
+        s->first  = std::min(s->first, std::max(s->second - 1, 0));
+        to        = s->first;
+    }
+    return spans;
+}
+
+}  // namespace
+
 AlignOutput align_row(const std::vector<CtcWord> & words,
                       bool                         label_error,
                       const float *                ctc_logits,
@@ -643,10 +670,15 @@ AlignOutput align_row(const std::vector<CtcWord> & words,
         out.error = "pieces outside the CTC vocabulary";
         return out;
     }
+    // Slots per CTC frame: 1, or more when the labels do not fit.
+    int slots = 1;
     if (n_frames < std::max(1, L + R)) {
         out.error = std::to_string(n_frames) + " frames are too few for " + std::to_string(L) + " CTC labels with " +
                     std::to_string(R) + " adjacent repeats";
-        return out;
+        if (n_frames < 1) {
+            return out;
+        }
+        slots = kSlotSlack * (L + R) / n_frames + 1;
     }
     if (L == 0) {
         return out;
@@ -663,22 +695,24 @@ AlignOutput align_row(const std::vector<CtcWord> & words,
     for (int t = 0; t < n_frames; ++t) {
         stats[t] = log_softmax_stats(ctc_logits + static_cast<size_t>(t) * n_classes, n_classes);
     }
-    auto logp = [&](int t, int c) -> float {
+    auto logp = [&](int slot, int c) -> float {
+        const int t = slot / slots;
         return log_softmax_value(ctc_logits[static_cast<size_t>(t) * n_classes + c], stats[t]);
     };
 
     // 2. forced alignment and merge_tokens.
     std::vector<int32_t> path;
-    if (!forced_align_impl(logp, n_frames, n_classes, labels.data(), L, blank_id, path)) {
+    const int            n_slots = n_frames * slots;
+    if (!forced_align_impl(logp, n_slots, n_classes, labels.data(), L, blank_id, path)) {
         out.error = "forced alignment failed";
         return out;
     }
     out.frame_labels = path;
     out.frame_scores.resize(path.size());
-    for (int t = 0; t < n_frames; ++t) {
+    for (int t = 0; t < n_slots; ++t) {
         out.frame_scores[t] = logp(t, path[t]);
     }
-    out.token_spans = detail::merge_tokens(path.data(), n_frames, blank_id);
+    out.token_spans = detail::merge_tokens(path.data(), n_slots, blank_id);
 
     // 3. each word's span: its first label's start .. its last label's end.
     std::vector<AlignedWord> timed;
@@ -694,7 +728,7 @@ AlignOutput align_row(const std::vector<CtcWord> & words,
         }
         const CtcSpan & first = out.token_spans[next_span];
         const CtcSpan & last  = out.token_spans[next_span + w.labels.size() - 1];
-        out.anchors.emplace_back(first.start * sub, last.end * sub);
+        out.anchors.emplace_back(first.start * sub / slots, last.end * sub / slots);
         // Each label against blank on its own frames. Not the softmax posterior:
         // this CTC head aligns but does not transcribe, and other classes outscore
         // a correct label by so much that its posterior is about 0.
@@ -703,7 +737,7 @@ AlignOutput align_row(const std::vector<CtcWord> & words,
         for (size_t s = next_span; s < next_span + w.labels.size(); ++s) {
             const CtcSpan & span = out.token_spans[s];
             for (int t = span.start; t < span.end; ++t, ++n_p) {
-                const float * row = ctc_logits + static_cast<size_t>(t) * n_classes;
+                const float * row = ctc_logits + static_cast<size_t>(t / slots) * n_classes;
                 p_sum += 1.0 / (1.0 + std::exp(static_cast<double>(row[blank_id]) - row[span.label]));
             }
         }
@@ -713,6 +747,25 @@ AlignOutput align_row(const std::vector<CtcWord> & words,
         aw.source  = static_cast<int>(i);
         aw.align_p = static_cast<float>(p_sum / n_p);
         timed.push_back(std::move(aw));
+    }
+
+    auto estimate = [&]() {
+        const auto boundaries = estimate_boundaries(out.anchors, n_mel_valid);
+        for (size_t w = 0; w < timed.size(); ++w) {
+            timed[w].start_frame = boundaries[w].first;
+            timed[w].end_frame   = boundaries[w].second;
+            timed[w].estimated   = true;
+        }
+        out.words = std::move(timed);
+    };
+    if (slots > 1) {
+        estimate();
+        // The debug intermediates are the reference's, which has none here.
+        out.frame_labels.clear();
+        out.frame_scores.clear();
+        out.token_spans.clear();
+        out.anchors.clear();
+        return out;
     }
 
     // 4. log-sigmoid (f32) of the boundary logits, cast to f64, the last frame
@@ -732,6 +785,7 @@ AlignOutput align_row(const std::vector<CtcWord> & words,
     if (!detail::place_word_boundaries(start_scores.data(), end_scores.data(), n_positions, out.anchors,
                                        params.window_frames, params.penalty, params.min_duration_frames, boundaries)) {
         out.error = "infeasible word boundary placement";
+        estimate();
         return out;
     }
     for (size_t w = 0; w < timed.size(); ++w) {

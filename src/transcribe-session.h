@@ -92,6 +92,7 @@ struct transcribe_session : transcribe::SessionCore {
         int         first_token = 0;
         int         n_tokens    = 0;
         float       align_p     = NAN;
+        bool        estimated   = false;
     };
 
     struct SegmentEntry {

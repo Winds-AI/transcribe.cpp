@@ -276,8 +276,10 @@ bool do_row(Reader & in, Writer & out, double & seconds) {
         out.put<int32_t>(a.first);
         out.put<int32_t>(a.second);
     }
-    out.put<int32_t>(static_cast<int32_t>(r.words.size()));
-    for (const auto & w : r.words) {
+    // An error row has no words in the reference; ours are estimates.
+    const std::vector<cv2::AlignedWord> timed = r.error.empty() ? r.words : std::vector<cv2::AlignedWord>{};
+    out.put<int32_t>(static_cast<int32_t>(timed.size()));
+    for (const auto & w : timed) {
         out.put_str(w.text);
         out.put<int32_t>(w.start_frame);
         out.put<int32_t>(w.end_frame);

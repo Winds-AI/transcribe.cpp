@@ -206,6 +206,20 @@ transcribe_apply_warnings(transcribe_cohere_v2_ts_sidecar_unit)
 add_test(NAME transcribe_cohere_v2_ts_sidecar_unit
     COMMAND transcribe_cohere_v2_ts_sidecar_unit)
 
+# Word times when a cohere_v2 text is too long for its audio.
+add_executable(transcribe_cohere_v2_align_unit
+    cohere_v2_align_unit.cpp)
+
+target_link_libraries(transcribe_cohere_v2_align_unit PRIVATE transcribe ggml)
+
+target_include_directories(transcribe_cohere_v2_align_unit PRIVATE
+    ${CMAKE_SOURCE_DIR}/src)
+
+transcribe_apply_warnings(transcribe_cohere_v2_align_unit)
+
+add_test(NAME transcribe_cohere_v2_align_unit
+    COMMAND transcribe_cohere_v2_align_unit)
+
 # -----------------------------------------------------------------------------
 # Backend init_backends() runtime behavior
 # -----------------------------------------------------------------------------

@@ -1462,6 +1462,7 @@ void assemble_result(CohereV2Model * m, const RunConfig & rc, const std::vector<
                     we.t1_ms     = (offset_frames + w.end_frame) * ms_per_frame;
                     we.seg_index = static_cast<int>(out.segments.size());
                     we.align_p   = w.align_p;
+                    we.estimated = w.estimated;
                     out.words.push_back(std::move(we));
                 }
             }
@@ -1488,8 +1489,9 @@ void assemble_result(CohereV2Model * m, const RunConfig & rc, const std::vector<
 void log_alignment_errors(const std::vector<PieceResult> & pieces) {
     for (size_t i = 0; i < pieces.size(); ++i) {
         if (!pieces[i].align_error.empty()) {
-            log_msg(TRANSCRIBE_LOG_LEVEL_WARN, "%s: word alignment of piece %zu failed (%s); its words are missing",
-                    kTag, i, pieces[i].align_error.c_str());
+            log_msg(TRANSCRIBE_LOG_LEVEL_WARN, "%s: word alignment of piece %zu failed (%s); %s", kTag, i,
+                    pieces[i].align_error.c_str(),
+                    pieces[i].words.empty() ? "its words are missing" : "the times of its words are estimates");
         }
     }
 }

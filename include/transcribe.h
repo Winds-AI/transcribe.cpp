@@ -2774,6 +2774,10 @@ struct transcribe_word {
      * against blank, over the frames forced alignment assigns them. In [0, 1];
      * NaN when the family has no such head. A hint, not calibrated. */
     float        align_p;
+    /* t0_ms and t1_ms are estimates: the text could not be aligned with the
+     * audio, usually because the decoder fell into a loop after some real words.
+     * Set for every word of that piece. (cohere_v2) */
+    bool         estimated;
 };
 
 TRANSCRIBE_API void transcribe_word_init(struct transcribe_word * out);

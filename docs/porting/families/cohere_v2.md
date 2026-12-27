@@ -333,8 +333,10 @@ Implementation: `src/arch/cohere_v2/` (forward map:
   Precompiled/BPE semantics, NFKC/casefold tables from the reference's
   unicodedata, grapheme clusters per unicode-segmentation 1.13.3 = Unicode 17)
   and `align.cpp` (SLEEF-exact exp/log/log1p, torchaudio forced_align tie
-  rules, the boundary DP in f64). Alignment errors are logged; that piece has
-  no words (reference behaviour).
+  rules, the boundary DP in f64). Alignment errors are logged. The reference
+  then has no words for the piece; here, when the labels do not fit the frames
+  or no placement is feasible, the words come back with `estimated` set and
+  times from the same Viterbi on a finer time grid.
 - Telemetry: under `TRANSCRIBE_TIMESTAMPS_AUTO` a run also returns token rows
   with `p`, `entropy` and `margin` from each greedy step's logits. The model
   does not time tokens, so their times are 0 and every explicit kind leaves the

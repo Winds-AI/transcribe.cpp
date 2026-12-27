@@ -75,6 +75,7 @@ impl FromRaw<&sys::transcribe_word> for Word {
             n_tokens: raw.n_tokens,
             text: owned_str(raw.text),
             align_p: raw.align_p,
+            estimated: raw.estimated,
         }
     }
 }
