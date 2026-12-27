@@ -54,6 +54,10 @@
 #include "ggml-quants.h"
 #include "simd-mappings.h"
 
+#if defined(GGML_USE_Q8_PANELS)
+#include "arch/x86/q8-panels.h"
+#endif
+
 #include <array>
 #include <type_traits>
 
@@ -4602,6 +4606,10 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
     case GGML_TYPE_Q8_0: {
         if (Btype != GGML_TYPE_Q8_0)
            return false;
+#if defined(GGML_USE_Q8_PANELS)
+        if (ggml_q8_panels_matmul(m, n, k, A, lda, B, ldb, (float *)C, ldc, params->ith, params->nth))
+            return true;
+#endif
 #if defined(__AVX2__) || defined(__AVX512F__) || defined(__AVX__)
         tinyBLAS_Q0_AVX<block_q8_0, block_q8_0, float> tb{
             k, (const block_q8_0 *)A, lda,

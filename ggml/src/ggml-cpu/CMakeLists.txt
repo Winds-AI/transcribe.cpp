@@ -297,6 +297,42 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
             ggml-cpu/arch/x86/repack.cpp
             )
 
+        # Q8_0 matmul for AVX-VNNI, part of every x86 build and chosen at run time.
+        # The flags are the same for all variants, so they can be set on the one file.
+        if (GGML_LLAMAFILE AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+            if (MSVC)
+                set(Q8_PANELS_FLAGS /arch:AVX2)
+                if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+                    list(APPEND Q8_PANELS_FLAGS /clang:-mavxvnni)
+                endif()
+            else()
+                set(Q8_PANELS_FLAGS -mavx2 -mfma -mf16c -mavxvnni)
+            endif()
+
+            include(CheckCXXSourceCompiles)
+            set(CMAKE_REQUIRED_FLAGS_SAVE ${CMAKE_REQUIRED_FLAGS})
+            string(REPLACE ";" " " CMAKE_REQUIRED_FLAGS "${Q8_PANELS_FLAGS}")
+            check_cxx_source_compiles("
+                #include <immintrin.h>
+                int main() {
+                    __m256i v = _mm256_set1_epi8(1);
+                    v = _mm256_dpbusd_avx_epi32(v, v, v);
+                    return _mm256_extract_epi32(v, 0);
+                }" GGML_COMPILER_AVX_VNNI)
+            set(CMAKE_REQUIRED_FLAGS ${CMAKE_REQUIRED_FLAGS_SAVE})
+
+            if (GGML_COMPILER_AVX_VNNI)
+                list(APPEND GGML_CPU_SOURCES
+                    ggml-cpu/arch/x86/q8-panels.h
+                    ggml-cpu/arch/x86/q8-panels.cpp
+                    ggml-cpu/arch/x86/q8-panels-avxvnni.cpp
+                    )
+                set_source_files_properties(ggml-cpu/arch/x86/q8-panels-avxvnni.cpp
+                    PROPERTIES COMPILE_OPTIONS "${Q8_PANELS_FLAGS}")
+                target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_USE_Q8_PANELS)
+            endif()
+        endif()
+
         if (MSVC)
             # instruction set detection for MSVC only
             if (GGML_NATIVE)

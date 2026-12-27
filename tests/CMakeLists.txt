@@ -128,6 +128,24 @@ add_test(NAME transcribe_backend_classification_unit
     COMMAND transcribe_backend_classification_unit)
 
 # -----------------------------------------------------------------------------
+# Q8_0 matmul unit test
+# -----------------------------------------------------------------------------
+#
+# Q8_0 matmuls against a double-precision reference, on the shapes around the
+# limits of the AVX-VNNI kernel in ggml/src/ggml-cpu/arch/x86/q8-panels.cpp.
+
+add_executable(transcribe_q8_matmul_unit
+    q8_matmul_unit.cpp)
+
+target_link_libraries(transcribe_q8_matmul_unit PRIVATE ggml)
+
+transcribe_apply_warnings(transcribe_q8_matmul_unit)
+
+add_test(NAME transcribe_q8_matmul_unit
+    COMMAND transcribe_q8_matmul_unit)
+set_tests_properties(transcribe_q8_matmul_unit PROPERTIES SKIP_RETURN_CODE 77)
+
+# -----------------------------------------------------------------------------
 # Backend GPU probe order unit test
 # -----------------------------------------------------------------------------
 #

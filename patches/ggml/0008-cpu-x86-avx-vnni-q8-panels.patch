@@ -1,0 +1,489 @@
+diff --git a/src/ggml-cpu/CMakeLists.txt b/src/ggml-cpu/CMakeLists.txt
+index 3fdb002f..be043a98 100644
+--- a/src/ggml-cpu/CMakeLists.txt
++++ b/src/ggml-cpu/CMakeLists.txt
+@@ -297,6 +297,42 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
+             ggml-cpu/arch/x86/repack.cpp
+             )
+ 
++        # Q8_0 matmul for AVX-VNNI, part of every x86 build and chosen at run time.
++        # The flags are the same for all variants, so they can be set on the one file.
++        if (GGML_LLAMAFILE AND CMAKE_SIZEOF_VOID_P EQUAL 8)
++            if (MSVC)
++                set(Q8_PANELS_FLAGS /arch:AVX2)
++                if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
++                    list(APPEND Q8_PANELS_FLAGS /clang:-mavxvnni)
++                endif()
++            else()
++                set(Q8_PANELS_FLAGS -mavx2 -mfma -mf16c -mavxvnni)
++            endif()
++
++            include(CheckCXXSourceCompiles)
++            set(CMAKE_REQUIRED_FLAGS_SAVE ${CMAKE_REQUIRED_FLAGS})
++            string(REPLACE ";" " " CMAKE_REQUIRED_FLAGS "${Q8_PANELS_FLAGS}")
++            check_cxx_source_compiles("
++                #include <immintrin.h>
++                int main() {
++                    __m256i v = _mm256_set1_epi8(1);
++                    v = _mm256_dpbusd_avx_epi32(v, v, v);
++                    return _mm256_extract_epi32(v, 0);
++                }" GGML_COMPILER_AVX_VNNI)
++            set(CMAKE_REQUIRED_FLAGS ${CMAKE_REQUIRED_FLAGS_SAVE})
++
++            if (GGML_COMPILER_AVX_VNNI)
++                list(APPEND GGML_CPU_SOURCES
++                    ggml-cpu/arch/x86/q8-panels.h
++                    ggml-cpu/arch/x86/q8-panels.cpp
++                    ggml-cpu/arch/x86/q8-panels-avxvnni.cpp
++                    )
++                set_source_files_properties(ggml-cpu/arch/x86/q8-panels-avxvnni.cpp
++                    PROPERTIES COMPILE_OPTIONS "${Q8_PANELS_FLAGS}")
++                target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_USE_Q8_PANELS)
++            endif()
++        endif()
++
+         if (MSVC)
+             # instruction set detection for MSVC only
+             if (GGML_NATIVE)
+diff --git a/src/ggml-cpu/arch/x86/q8-panels-avxvnni.cpp b/src/ggml-cpu/arch/x86/q8-panels-avxvnni.cpp
+new file mode 100644
+index 00000000..1f4f2fd3
+--- /dev/null
++++ b/src/ggml-cpu/arch/x86/q8-panels-avxvnni.cpp
+@@ -0,0 +1,201 @@
++// Built with -mavxvnni -mfma -mf16c in every configuration, so nothing here may
++// run before q8-panels.cpp has checked the CPU. Everything but the entry point is
++// static and no library templates are used: the linker could otherwise pick this
++// file's copy of a shared inline function for code that runs on older CPUs.
++
++#include "q8-panels.h"
++
++#include <immintrin.h>
++#include <string.h>
++
++#if defined(_MSC_VER) && !defined(__clang__)
++#    define Q8_INLINE   static __forceinline
++#    define Q8_NOINLINE static __declspec(noinline)
++#else
++#    define Q8_INLINE   static inline __attribute__((always_inline))
++#    define Q8_NOINLINE static __attribute__((noinline))
++#endif
++
++#define ROWS GGML_Q8_PANELS_ROWS
++#define COLS GGML_Q8_PANELS_COLS
++
++typedef struct ggml_q8_panels_a panel_a;
++typedef struct ggml_q8_panels_b panel_b;
++
++// block_q8_0
++struct block {
++    uint16_t d;
++    int8_t   qs[32];
++};
++
++static_assert(sizeof(block) == 34, "wrong Q8_0 block size");
++static_assert(sizeof(panel_a) == 320, "wrong panel size");
++
++// Interleave one block of eight rows: an 8x8 transpose of 32-bit words.
++Q8_INLINE void pack_a(panel_a * p, const block * src, int64_t lda) {
++    __m256i x[8];
++    __m256i u[8];
++    __m256i v[8];
++    for (int i = 0; i < 8; i++) {
++        x[i] = _mm256_loadu_si256((const __m256i *) src[i * lda].qs);
++    }
++    for (int i = 0; i < 8; i += 2) {
++        u[i]     = _mm256_unpacklo_epi32(x[i], x[i + 1]);
++        u[i + 1] = _mm256_unpackhi_epi32(x[i], x[i + 1]);
++    }
++    for (int i = 0; i < 8; i += 4) {
++        v[i]     = _mm256_unpacklo_epi64(u[i], u[i + 2]);
++        v[i + 1] = _mm256_unpackhi_epi64(u[i], u[i + 2]);
++        v[i + 2] = _mm256_unpacklo_epi64(u[i + 1], u[i + 3]);
++        v[i + 3] = _mm256_unpackhi_epi64(u[i + 1], u[i + 3]);
++    }
++
++    const __m256i ones = _mm256_set1_epi8(1);
++    __m256i       sum  = _mm256_setzero_si256();
++    for (int i = 0; i < 4; i++) {
++        const __m256i lo = _mm256_permute2x128_si256(v[i], v[i + 4], 0x20);
++        const __m256i hi = _mm256_permute2x128_si256(v[i], v[i + 4], 0x31);
++        _mm256_store_si256((__m256i *) p->v[i], lo);
++        _mm256_store_si256((__m256i *) p->v[i + 4], hi);
++        sum = _mm256_dpbusd_avx_epi32(sum, ones, lo);
++        sum = _mm256_dpbusd_avx_epi32(sum, ones, hi);
++    }
++
++    // dpbusd wants one unsigned operand: (b + 128) * a - 128 * a = b * a
++    _mm256_store_si256((__m256i *) p->bias, _mm256_sub_epi32(_mm256_setzero_si256(), _mm256_slli_epi32(sum, 7)));
++
++    const __m128i d = _mm_setr_epi16((short) src[0].d, (short) src[lda].d, (short) src[2 * lda].d,
++                                     (short) src[3 * lda].d, (short) src[4 * lda].d, (short) src[5 * lda].d,
++                                     (short) src[6 * lda].d, (short) src[7 * lda].d);
++    _mm256_store_ps(p->d, _mm256_cvtph_ps(d));
++}
++
++// Interleave one block of up to five columns; missing columns become zero.
++Q8_INLINE void pack_b(panel_b * p, const block * src, int64_t ldb, int64_t cols) {
++    for (int r = 0; r < COLS; r++) {
++        if (r >= cols) {
++            p->d[r] = 0.0f;
++            for (int i = 0; i < 8; i++) {
++                p->v[i][r] = 0;
++            }
++            continue;
++        }
++        const block * x = src + r * ldb;
++        p->d[r]         = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(x->d)));
++        for (int i = 0; i < 8; i++) {
++            uint32_t word;
++            memcpy(&word, x->qs + 4 * i, 4);
++            p->v[i][r] = word ^ 0x80808080u;
++        }
++    }
++}
++
++// Eight rows times one group of columns, of which cols are written.
++Q8_INLINE void mul(const panel_a * a, const panel_b * b, int64_t k, float * c, int64_t ldc, int64_t cols) {
++    __m256 s0 = _mm256_setzero_ps();
++    __m256 s1 = s0;
++    __m256 s2 = s0;
++    __m256 s3 = s0;
++    __m256 s4 = s0;
++
++    for (int64_t l = 0; l < k; l++) {
++        __m256i q0 = _mm256_load_si256((const __m256i *) a[l].bias);
++        __m256i q1 = q0;
++        __m256i q2 = q0;
++        __m256i q3 = q0;
++        __m256i q4 = q0;
++
++#define STEP(i)                                                                            \
++    do {                                                                                   \
++        const __m256i w = _mm256_load_si256((const __m256i *) a[l].v[i]);                  \
++        q0              = _mm256_dpbusd_avx_epi32(q0, _mm256_set1_epi32((int) b[l].v[i][0]), w); \
++        q1              = _mm256_dpbusd_avx_epi32(q1, _mm256_set1_epi32((int) b[l].v[i][1]), w); \
++        q2              = _mm256_dpbusd_avx_epi32(q2, _mm256_set1_epi32((int) b[l].v[i][2]), w); \
++        q3              = _mm256_dpbusd_avx_epi32(q3, _mm256_set1_epi32((int) b[l].v[i][3]), w); \
++        q4              = _mm256_dpbusd_avx_epi32(q4, _mm256_set1_epi32((int) b[l].v[i][4]), w); \
++    } while (0)
++        STEP(0);
++        STEP(1);
++        STEP(2);
++        STEP(3);
++        STEP(4);
++        STEP(5);
++        STEP(6);
++        STEP(7);
++#undef STEP
++
++        const __m256 d = _mm256_load_ps(a[l].d);
++        s0 = _mm256_fmadd_ps(_mm256_mul_ps(d, _mm256_set1_ps(b[l].d[0])), _mm256_cvtepi32_ps(q0), s0);
++        s1 = _mm256_fmadd_ps(_mm256_mul_ps(d, _mm256_set1_ps(b[l].d[1])), _mm256_cvtepi32_ps(q1), s1);
++        s2 = _mm256_fmadd_ps(_mm256_mul_ps(d, _mm256_set1_ps(b[l].d[2])), _mm256_cvtepi32_ps(q2), s2);
++        s3 = _mm256_fmadd_ps(_mm256_mul_ps(d, _mm256_set1_ps(b[l].d[3])), _mm256_cvtepi32_ps(q3), s3);
++        s4 = _mm256_fmadd_ps(_mm256_mul_ps(d, _mm256_set1_ps(b[l].d[4])), _mm256_cvtepi32_ps(q4), s4);
++    }
++
++    _mm256_storeu_ps(c, s0);
++    if (cols > 1) {
++        _mm256_storeu_ps(c + ldc, s1);
++    }
++    if (cols > 2) {
++        _mm256_storeu_ps(c + 2 * ldc, s2);
++    }
++    if (cols > 3) {
++        _mm256_storeu_ps(c + 3 * ldc, s3);
++    }
++    if (cols > 4) {
++        _mm256_storeu_ps(c + 4 * ldc, s4);
++    }
++}
++
++Q8_NOINLINE void mul_panel(const panel_a * wa,
++                           int64_t         tiles,
++                           const panel_b * wb,
++                           int64_t         n,
++                           int64_t         k,
++                           float *         c,
++                           int64_t         ldc) {
++    // groups of columns that stay in cache while the panel's rows go by
++    const int64_t width = COLS * (k <= 32 ? 48 : 19);
++    for (int64_t j0 = 0; j0 < n; j0 += width) {
++        const int64_t j1 = j0 + width < n ? j0 + width : n;
++        for (int64_t t = 0; t < tiles; t++) {
++            for (int64_t j = j0; j < j1; j += COLS) {
++                mul(wa + t * k, wb + j / COLS * k, k, c + j * ldc + t * ROWS, ldc, n - j);
++            }
++        }
++    }
++}
++
++void ggml_q8_panels_kernel_avxvnni(int64_t                   row0,
++                                   int64_t                   row1,
++                                   int64_t                   n,
++                                   int64_t                   k,
++                                   const void *              a,
++                                   int64_t                   lda,
++                                   const void *              b,
++                                   int64_t                   ldb,
++                                   float *                   c,
++                                   int64_t                   ldc,
++                                   struct ggml_q8_panels_a * wa,
++                                   int64_t                   panel,
++                                   struct ggml_q8_panels_b * wb) {
++    const block * rows    = (const block *) a;
++    const block * columns = (const block *) b;
++
++    for (int64_t j = 0; j < n; j += COLS) {
++        for (int64_t l = 0; l < k; l++) {
++            pack_b(wb + j / COLS * k + l, columns + j * ldb + l, ldb, n - j);
++        }
++    }
++
++    for (int64_t i = row0; i < row1; i += panel * ROWS) {
++        const int64_t left  = (row1 - i) / ROWS;
++        const int64_t tiles = left < panel ? left : panel;
++        for (int64_t t = 0; t < tiles; t++) {
++            for (int64_t l = 0; l < k; l++) {
++                pack_a(wa + t * k + l, rows + (i + t * ROWS) * lda + l, lda);
++            }
++        }
++        mul_panel(wa, tiles, wb, n, k, c + i, ldc);
++    }
++}
+diff --git a/src/ggml-cpu/arch/x86/q8-panels.cpp b/src/ggml-cpu/arch/x86/q8-panels.cpp
+new file mode 100644
+index 00000000..411027aa
+--- /dev/null
++++ b/src/ggml-cpu/arch/x86/q8-panels.cpp
+@@ -0,0 +1,135 @@
++#include "q8-panels.h"
++
++#include "ggml-impl.h"
++
++#include <algorithm>
++
++#if defined(_MSC_VER)
++#    include <intrin.h>
++#else
++#    include <cpuid.h>
++#endif
++
++namespace {
++
++// Columns of B handled at a time. This bounds the workspace, so long and
++// batched inputs take the same path as short ones.
++constexpr int64_t MAX_COLS = 510;
++static_assert(MAX_COLS % GGML_Q8_PANELS_COLS == 0, "column groups must be full");
++
++// Interleaved rows of A kept at a time, sized to stay in L2.
++constexpr int64_t PANEL_BYTES = 144 * 1024;
++
++void cpuid(uint32_t leaf, uint32_t subleaf, uint32_t regs[4]) {
++#if defined(_MSC_VER)
++    int r[4];
++    __cpuidex(r, (int) leaf, (int) subleaf);
++    for (int i = 0; i < 4; i++) {
++        regs[i] = (uint32_t) r[i];
++    }
++#else
++    __cpuid_count(leaf, subleaf, regs[0], regs[1], regs[2], regs[3]);
++#endif
++}
++
++uint64_t xgetbv0() {
++#if defined(_MSC_VER) && !defined(__clang__)
++    return _xgetbv(0);
++#else
++    // inline asm rather than the intrinsic, so this builds without -mxsave
++    uint32_t eax, edx;
++    __asm__ __volatile__("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0));
++    return ((uint64_t) edx << 32) | eax;
++#endif
++}
++
++// Asks the CPU, unlike ggml_cpu_has_avx_vnni(), which reports what the backend
++// was compiled for.
++bool detect_avx_vnni() {
++    uint32_t r[4];
++    cpuid(0, 0, r);
++    if (r[0] < 7) {
++        return false;
++    }
++
++    cpuid(1, 0, r);
++    const uint32_t need_1_ecx = (1u << 12) | (1u << 27) | (1u << 28) | (1u << 29);  // FMA, OSXSAVE, AVX, F16C
++    if ((r[2] & need_1_ecx) != need_1_ecx || (xgetbv0() & 0x6) != 0x6) {  // the OS saves XMM and YMM
++        return false;
++    }
++
++    cpuid(7, 0, r);
++    if (r[0] < 1 || !(r[1] & (1u << 5))) {  // AVX2
++        return false;
++    }
++
++    cpuid(7, 1, r);
++    return r[0] & (1u << 4);  // AVX-VNNI
++}
++
++// Grows to the largest matmul a thread has seen and is freed with the thread.
++struct workspace {
++    void * data = nullptr;
++    size_t size = 0;
++
++    void * reserve(size_t need) {
++        if (need > size) {
++            ggml_aligned_free(data, size);
++            data = ggml_aligned_malloc(need);
++            GGML_ASSERT(data != nullptr);
++            size = need;
++        }
++        return data;
++    }
++
++    ~workspace() { ggml_aligned_free(data, size); }
++};
++
++}  // namespace
++
++bool ggml_q8_panels_matmul(int64_t      m,
++                           int64_t      n,
++                           int64_t      k,
++                           const void * a,
++                           int64_t      lda,
++                           const void * b,
++                           int64_t      ldb,
++                           float *      c,
++                           int64_t      ldc,
++                           int          ith,
++                           int          nth) {
++    // Interleaving has to pay for itself: leave narrow inputs, such as the
++    // single columns of a decoder step, to the caller's kernel.
++    if (n < 16 || m < 128 || m % GGML_Q8_PANELS_ROWS != 0 || k < 4 || k > 256) {
++        return false;
++    }
++
++    static const bool supported = detect_avx_vnni();
++    if (!supported) {
++        return false;
++    }
++
++    const int64_t tiles = m / GGML_Q8_PANELS_ROWS;
++    const int64_t row0  = tiles * ith / nth * GGML_Q8_PANELS_ROWS;
++    const int64_t row1  = tiles * (ith + 1) / nth * GGML_Q8_PANELS_ROWS;
++    if (row0 == row1) {
++        return true;
++    }
++
++    const int64_t panel  = std::max<int64_t>(1, PANEL_BYTES / (int64_t) (sizeof(ggml_q8_panels_a) * k));
++    const int64_t groups = (std::min(n, MAX_COLS) + GGML_Q8_PANELS_COLS - 1) / GGML_Q8_PANELS_COLS;
++    const size_t  size_a = sizeof(ggml_q8_panels_a) * panel * k;
++    const size_t  size_b = sizeof(ggml_q8_panels_b) * groups * k;
++
++    static thread_local workspace ws;
++    char *                        data = (char *) ws.reserve(size_a + size_b);
++
++    const char * columns = (const char *) b;
++    const size_t stride  = ggml_type_size(GGML_TYPE_Q8_0) * ldb;
++    for (int64_t j = 0; j < n; j += MAX_COLS) {
++        ggml_q8_panels_kernel_avxvnni(row0, row1, std::min(n - j, MAX_COLS), k, a, lda, columns + j * stride, ldb,
++                                      c + j * ldc, ldc, (ggml_q8_panels_a *) data, panel,
++                                      (ggml_q8_panels_b *) (data + size_a));
++    }
++    return true;
++}
+diff --git a/src/ggml-cpu/arch/x86/q8-panels.h b/src/ggml-cpu/arch/x86/q8-panels.h
+new file mode 100644
+index 00000000..bd803805
+--- /dev/null
++++ b/src/ggml-cpu/arch/x86/q8-panels.h
+@@ -0,0 +1,62 @@
++#pragma once
++
++// Q8_0 x Q8_0 -> F32 matmul for x86 CPUs with AVX-VNNI.
++//
++// llamafile's Q8_0 kernel converts eight partial sums to float for every pair
++// of blocks and adds them up at the end. Here eight rows of A are interleaved
++// four bytes at a time, so a register holds one running integer sum per row and
++// each pair of blocks is converted to float once.
++//
++// q8-panels.cpp decides whether the kernel can run and owns its workspace. It
++// is built like the rest of the backend. q8-panels-avxvnni.cpp is the only file
++// built with -mavxvnni and is entered only after the CPU check has passed.
++
++#include <stddef.h>
++#include <stdint.h>
++
++#define GGML_Q8_PANELS_ROWS 8  // rows of A per panel
++#define GGML_Q8_PANELS_COLS 5  // columns of B per group
++
++// one block column of eight interleaved rows of A
++struct ggml_q8_panels_a {
++    int32_t bias[GGML_Q8_PANELS_ROWS];  // -128 * sum of the block, see the kernel
++    float   d[GGML_Q8_PANELS_ROWS];
++    int32_t v[8][GGML_Q8_PANELS_ROWS];  // four consecutive bytes of each row
++};
++
++// one block of five columns of B, offset by 128 to be unsigned
++struct ggml_q8_panels_b {
++    uint32_t v[8][GGML_Q8_PANELS_COLS];
++    float    d[GGML_Q8_PANELS_COLS];
++};
++
++// Computes thread ith's share of C, or returns false without touching C if this
++// CPU or this shape is not covered. The answer is the same for every thread.
++// Sizes and strides are those of llamafile_sgemm(): k, lda and ldb in blocks.
++bool ggml_q8_panels_matmul(int64_t      m,
++                           int64_t      n,
++                           int64_t      k,
++                           const void * a,
++                           int64_t      lda,
++                           const void * b,
++                           int64_t      ldb,
++                           float *      c,
++                           int64_t      ldc,
++                           int          ith,
++                           int          nth);
++
++// Rows of A [row0, row1), both multiples of 8, times n columns of B.
++//   wa: k * panel elements aligned to 32 bytes, wb: k * ceil(n / 5) elements
++void ggml_q8_panels_kernel_avxvnni(int64_t                   row0,
++                                   int64_t                   row1,
++                                   int64_t                   n,
++                                   int64_t                   k,
++                                   const void *              a,
++                                   int64_t                   lda,
++                                   const void *              b,
++                                   int64_t                   ldb,
++                                   float *                   c,
++                                   int64_t                   ldc,
++                                   struct ggml_q8_panels_a * wa,
++                                   int64_t                   panel,
++                                   struct ggml_q8_panels_b * wb);
+diff --git a/src/ggml-cpu/llamafile/sgemm.cpp b/src/ggml-cpu/llamafile/sgemm.cpp
+index 36b80051..b6e4ca11 100644
+--- a/src/ggml-cpu/llamafile/sgemm.cpp
++++ b/src/ggml-cpu/llamafile/sgemm.cpp
+@@ -54,6 +54,10 @@
+ #include "ggml-quants.h"
+ #include "simd-mappings.h"
+ 
++#if defined(GGML_USE_Q8_PANELS)
++#include "arch/x86/q8-panels.h"
++#endif
++
+ #include <array>
+ #include <type_traits>
+ 
+@@ -4602,6 +4606,10 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
+     case GGML_TYPE_Q8_0: {
+         if (Btype != GGML_TYPE_Q8_0)
+            return false;
++#if defined(GGML_USE_Q8_PANELS)
++        if (ggml_q8_panels_matmul(m, n, k, A, lda, B, ldb, (float *)C, ldc, params->ith, params->nth))
++            return true;
++#endif
+ #if defined(__AVX2__) || defined(__AVX512F__) || defined(__AVX__)
+         tinyBLAS_Q0_AVX<block_q8_0, block_q8_0, float> tb{
+             k, (const block_q8_0 *)A, lda,
